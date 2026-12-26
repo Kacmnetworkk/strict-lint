@@ -26,6 +26,26 @@ From the built checkout, try the package for one session with `pi --no-extension
 
 Use the CLI for `--changed` and versioned JSON reports.
 
+### Build or run with Docker
+
+Build and test the npm package, then export the tarball to `dist/docker/`:
+
+```sh
+docker build --target package --output type=local,dest=./dist/docker .
+```
+
+The build needs network access for public dependencies, but does not use npm credentials or publish anything. Docker does not resolve an npm sign-in block on your public IP.
+
+To run the standalone CLI in a container:
+
+```sh
+docker build -t strict-lint:local .
+docker run --rm --network none \
+  --mount "type=bind,src=$PWD,dst=/workspace,readonly" strict-lint:local --json
+```
+
+Run the second command from the project you want to scan. The image runs as a non-root user and includes Git for `--changed`, but not Pi or native linters. For `--changed` on Linux, if Git rejects the checkout ownership, pass `--user "$(id -u):$(id -g)"` as a Docker option to match your checkout's owner.
+
 ## Use from your project root
 
 ```sh

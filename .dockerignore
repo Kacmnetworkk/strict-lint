@@ -1,0 +1,10 @@
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!README.md
+!LICENSE
+!src/
+!src/**
+!test/
+!test/**
