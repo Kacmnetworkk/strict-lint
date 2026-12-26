@@ -151,6 +151,23 @@ export function cryptoFindings(file: string, source: string): Finding[] {
   return findings;
 }
 
+export async function scanPolicy(root: string, files: string[], signal?: AbortSignal) {
+  const findings: Finding[] = [];
+  let scanned = 0;
+  let skipped = 0;
+  let advisoriesLimited = false;
+  for (const file of files) {
+    signal?.throwIfAborted();
+    const source = await readCandidate(root, file).catch(() => undefined);
+    if (source === undefined) { skipped++; continue; }
+    scanned++;
+    const hits = cryptoFindings(file, source);
+    if (hits.length === 50 || hits.length > 100 - findings.length) advisoriesLimited = true;
+    findings.push(...hits.slice(0, 100 - findings.length));
+  }
+  return { findings, scanned, skipped, advisoriesLimited };
+}
+
 export function plan(files: string[], profile: Profile, scope = '.', projectFiles?: string[]): Job[] {
   const jobs: Job[] = [];
   const manifests = projectFiles ?? files;

@@ -1,13 +1,48 @@
 {
   "name": "strict-lint",
-  "version": "0.1.0",
-  "description": "Standalone native lint and policy checks for terminals and CI",
-  "private": true,
+  "version": "0.2.0",
+  "description": "Native lint and policy checks for terminals, CI, and Pi",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Kacmnetworkk/strict-lint.git"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
   "type": "module",
-  "bin": { "strict-lint": "./dist/cli.js" },
-  "files": ["dist"],
-  "engines": { "node": ">=22" },
+  "bin": {
+    "strict-lint": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "keywords": [
+    "pi-package",
+    "lint",
+    "ci"
+  ],
+  "pi": {
+    "extensions": [
+      "./dist/pi.js"
+    ]
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    }
+  },
   "scripts": {
     "build": "tsc",
     "test": "npm run build && node --test test/*.test.mjs",
@@ -15,6 +50,8 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
     "@types/node": "22.20.8",
     "typescript": "5.9.3"
   }

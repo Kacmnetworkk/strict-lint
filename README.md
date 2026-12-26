@@ -1,19 +1,30 @@
 # Strict Lint
 
-A CLI for running native code checks and flagging places to review during a post-quantum (PQ) migration. It runs without Pi, has no npm runtime dependencies, and does not upload reports.
+Run native code checks and flag places to review during a post-quantum (PQ) migration. The CLI and Pi extension ship in one package and use the same lint engine. The CLI runs without Pi or npm runtime dependencies. Strict Lint does not upload reports.
 
 ## Install from this checkout
 
-Requires Node.js 22+ and npm. No registry publication is needed:
+The packaged CLI requires Node.js 22+. Building this checkout and using the Pi extension require Node.js 22.19+ and npm; the extension is tested with Pi 1.11.0. No registry publication is needed.
 
 ```sh
 cd ~/Projects/strict-lint
 npm ci
 npm test
 npm pack
-npm install --global ./strict-lint-0.1.0.tgz
+npm install --global ./strict-lint-0.2.0.tgz
 strict-lint --help
 ```
+
+### Use in Pi
+
+From the built checkout, try the package for one session with `pi --no-extensions -e "$PWD"`. To enable it for future sessions, run `pi install "$PWD"`. If you already have the original loose-file Strict Lint extension, disable it in `pi config` before enabling this package permanently to avoid duplicate commands.
+
+- `/lint --policy [path]` scans without running subprocesses.
+- `/lint [path]` runs native checks in trusted projects after confirmation. `/lint --runtime` runs project tests from the root and also requires trust and confirmation.
+- `/lint-auto off` pauses automatic checks after Pi edits for the session; `/lint-auto on` re-enables them. In trusted projects, automatic native checks are limited to file-level Ruff and Tidy.
+- `/lint-report` shows the most recent report.
+
+Use the CLI for `--changed` and versioned JSON reports.
 
 ## Use from your project root
 
@@ -62,4 +73,19 @@ Install the tools needed for your project; they are not bundled:
 
 GitHub Actions runs on pushes to `main` and on pull requests. It installs locked dependencies, builds and tests with `npm test`, then runs `npm run lint:self` (a full `--static` scan, not a changed-files scan). Type-check failures block CI; PQ migration advisories are reported but not gated because this repository defines the matching rules.
 
-The standalone source started from the local Pi extension's lint engine. The installed extension and its `/lint` commands are unchanged. Run `npm test` for engine and CLI tests; most CLI tests do not need native analyzers installed.
+`npm test` covers the engine and CLI and installs a packed tarball into a temporary directory to smoke-test the CLI and Pi commands. The smoke test does not require native analyzers, model credentials, or registry publication.
+
+## Publishing to npm
+
+After CI passes, build the tarball and review its contents before publishing:
+
+```sh
+npm ci --ignore-scripts
+npm test
+npm pack
+npm publish ./strict-lint-0.2.0.tgz --dry-run
+```
+
+To release the reviewed tarball, sign in to npm with an account allowed to publish `strict-lint`, then run `npm publish ./strict-lint-0.2.0.tgz --access public`. Publishing the package makes its compiled files public; it does not change the visibility of the GitHub repository.
+
+Once published, install the CLI with `npm install -g strict-lint` or the Pi extension with `pi install npm:strict-lint`.

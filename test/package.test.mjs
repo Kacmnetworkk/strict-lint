@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const pi = join(repo, 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js');
+const npm = (args, cwd) => execFileSync(process.env.npm_execpath ? process.execPath : 'npm',
+  [...(process.env.npm_execpath ? [process.env.npm_execpath] : []), ...args],
+  { cwd, encoding: 'utf8', timeout: 30_000 });
+
+test('the packed CLI and Pi commands work without installing Pi as a runtime dependency', async t => {
+  const temp = await mkdtemp(join(tmpdir(), 'strict-lint-package-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const prefix = join(temp, 'install');
+  const agentDir = join(temp, 'agent');
+  const project = join(temp, 'project');
+  await mkdir(project);
+  await writeFile(join(project, 'main.py'), 'print("hello")\n');
+  const [tarball] = JSON.parse(npm(['pack', '--ignore-scripts', '--json', '--pack-destination', temp], repo));
+  npm(['install', '--prefix', prefix, '--offline', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', join(temp, tarball.filename)], temp);
+  const modules = join(prefix, 'node_modules');
+  assert.deepEqual((await readdir(modules)).filter(name => !name.startsWith('.')), ['strict-lint']);
+  const installed = join(modules, 'strict-lint');
+  const report = JSON.parse(execFileSync(process.execPath, [join(installed, 'dist/cli.js'), '--json'], { cwd: project, encoding: 'utf8', timeout: 10_000 }));
+  assert.equal(report.summary.files, 1);
+  assert.equal(report.exitCode, 0);
+
+  const env = { PATH: process.env.PATH, HOME: temp, USERPROFILE: temp };
+  execFileSync(process.execPath, [pi, '--agent-dir', agentDir, 'install', installed], { cwd: project, env, timeout: 15_000 });
+  const child = spawn(process.execPath, [pi, '--agent-dir', agentDir, '--offline', '--no-session', '--no-skills', '--mode', 'rpc'],
+    { cwd: project, env, timeout: 20_000, killSignal: 'SIGKILL' });
+  const closed = once(child, 'close');
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  const lines = createInterface({ input: child.stdout });
+  const send = record => child.stdin.write(`${JSON.stringify(record)}\n`);
+  const notices = [];
+  let completed = false;
+  try {
+    send({ id: 'commands', type: 'get_commands' });
+    for await (const line of lines) {
+      const event = JSON.parse(line);
+      if (event.type === 'extension_ui_request' && event.method === 'notify') notices.push(event.message);
+      if (event.type !== 'response') continue;
+      assert.equal(event.success, true, JSON.stringify(event));
+      if (event.id === 'commands') {
+        const commands = event.data.commands.filter(cmd => cmd.sourceInfo?.path === join(installed, 'dist/pi.js'));
+        assert.deepEqual(commands.map(cmd => cmd.name).sort(), ['lint', 'lint-auto', 'lint-report']);
+        send({ id: 'policy', type: 'prompt', message: '/lint --policy' });
+      } else if (event.id === 'policy') {
+        assert.equal(event.data.disposition, 'handled');
+        send({ id: 'report', type: 'prompt', message: '/lint-report' });
+      } else if (event.id === 'report') {
+        assert.equal(event.data.disposition, 'handled');
+        completed = true;
+        child.stdin.end();
+      }
+    }
+    const [code, signal] = await closed;
+    assert.equal(code, 0, `Pi exited with ${code ?? signal}: ${stderr}`);
+    assert.ok(completed, stderr);
+    assert.ok(notices.some(message => /STRICT LINT\s+policy/.test(message) && message.includes('0 PQ advisories')), notices.join('\n'));
+  } finally {
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await closed;
+  }
+});

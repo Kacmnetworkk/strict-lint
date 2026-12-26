@@ -4,7 +4,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { cleanLine, collectFiles, collectProjectFiles, cryptoFindings, maxJobs, plan, readCandidate, runChecks, type Exec, type Finding, type Outcome } from './engine.js';
+import { cleanLine, collectFiles, collectProjectFiles, maxJobs, plan, runChecks, scanPolicy, type Exec, type Finding, type Outcome } from './engine.js';
 import { collectChangedFiles } from './changed.js';
 import { nativeCoverage, type Gap } from './coverage.js';
 import { diagnosticsFor } from './diagnostics.js';
@@ -58,7 +58,7 @@ async function main() {
   const noOp = Boolean(values.changed && !inventory.files.length && !inventory.limited);
   const selection = { mode: values.changed ? 'changed' : 'all', base: values.base ?? null, noOp };
   const notes: string[] = noOp ? ['No supported changed files to check.'] : [];
-  const findings: Finding[] = [];
+  let findings: Finding[] = [];
   let outcomes: Outcome[] = [];
   const gaps: Gap[] = [];
   let native: ReturnType<typeof nativeCoverage> = [];
@@ -67,18 +67,11 @@ async function main() {
   if (inventory.limited) gap('file_limit', 'File discovery was limited; narrow the scope.');
 
   if (profile !== 'runtime') {
-    let skipped = 0;
-    let capped = false;
-    for (const file of inventory.files) {
-      const source = await readCandidate(root, file).catch(() => undefined);
-      if (source === undefined) { skipped++; continue; }
-      const hits = cryptoFindings(file, source);
-      if (hits.length === 50 || hits.length > 100 - findings.length) capped = true;
-      findings.push(...hits.slice(0, 100 - findings.length));
-    }
-    if (skipped) gap('policy_files_skipped', `${skipped} unreadable, binary, or oversized files skipped by policy.`);
-    if (capped) gap('policy_advisory_limit', 'PQ advisory limit reached; some findings may be omitted.');
-    policy = { scanned: inventory.files.length - skipped, skipped, advisoriesLimited: capped };
+    const { findings: hits, ...coverage } = await scanPolicy(root, inventory.files);
+    findings = hits;
+    policy = coverage;
+    if (policy.skipped) gap('policy_files_skipped', `${policy.skipped} unreadable, binary, or oversized files skipped by policy.`);
+    if (policy.advisoriesLimited) gap('policy_advisory_limit', 'PQ advisory limit reached; some findings may be omitted.');
   }
 
   if (profile !== 'policy' && !noOp) {
