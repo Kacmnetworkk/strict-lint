@@ -1,14 +1,15 @@
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 
-export type Language = 'Rust' | 'Java' | 'C++' | 'C#' | 'Python' | 'HTML' | 'Ada';
+export type Language = 'Rust' | 'Java' | 'C++' | 'C#' | 'Python' | 'HTML' | 'Ada' | 'TypeScript';
 export type Profile = 'auto' | 'static' | 'runtime';
-export type Job = { language: Language; label: string; bin: string; args: string[]; scratch?: boolean };
-export type Outcome = { job: Job; state: 'passed' | 'failed' | 'unavailable'; output: string };
+export type Job = { language: Language; label: string; bin: string; args: string[]; scratch?: boolean; scope?: 'project' };
+export type Outcome = { job: Job; state: 'passed' | 'failed' | 'unavailable'; output: string; outputTruncated?: boolean };
 export type Exec = (job: Job) => Promise<{ code: number; stdout: string; stderr: string; killed: boolean }>;
 const extensions: Readonly<Record<string, Language>> = {
   '.rs': 'Rust', '.java': 'Java', '.cpp': 'C++', '.cc': 'C++', '.cxx': 'C++', '.hpp': 'C++', '.hh': 'C++', '.hxx': 'C++', '.h': 'C++',
   '.cs': 'C#', '.py': 'Python', '.pyi': 'Python', '.htm': 'HTML', '.html': 'HTML', '.adb': 'Ada', '.ads': 'Ada',
+  '.ts': 'TypeScript', '.tsx': 'TypeScript', '.mts': 'TypeScript', '.cts': 'TypeScript',
 };
 export const languageOf = (file: string): Language | undefined => extensions[extname(file).toLowerCase()];
 const marker = /^(?:Cargo\.toml|pom\.xml|alire\.toml|CTestTestfile\.cmake|.+\.(?:slnx?|csproj|gpr))$/;
@@ -16,13 +17,16 @@ const config = /\.(?:json|toml|yaml|yml|conf|cfg|ini|xml)$/i;
 const ignored = /^(?:\..*|node_modules|target|build|dist|bin|obj|vendor|third_party|__pycache__|coverage)$/;
 const maxSize = 512 * 1024;
 export const maxJobs = 60;
+const maxFilesDefault = 800;
+const maxVisited = 12_000;
+const supported = (file: string) => Boolean(languageOf(file) || marker.test(basename(file)) || config.test(file));
 const shortPath = (path: string) => path.split(sep).join('/');
 const within = (root: string, path: string) => {
   const rel = relative(root, path);
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 };
 
-export async function collectFiles(rootPath: string, input = '.', maxFiles = 800): Promise<{ files: string[]; limited: boolean }> {
+export async function collectFiles(rootPath: string, input = '.', maxFiles = maxFilesDefault): Promise<{ files: string[]; limited: boolean }> {
   const root = await realpath(rootPath);
   const start = resolve(root, input);
   if (!within(root, start) || !within(root, await realpath(start))) throw new Error('Path is outside the current project');
@@ -32,14 +36,14 @@ export async function collectFiles(rootPath: string, input = '.', maxFiles = 800
   let limited = false;
   let visited = 0;
   async function scan(path: string, depth: number): Promise<void> {
-    if (files.length >= maxFiles || depth > 20 || ++visited > 12_000) { limited = true; return; }
+    if (files.length >= maxFiles || depth > 20 || ++visited > maxVisited) { limited = true; return; }
     const info = await lstat(path);
     if (info.isSymbolicLink()) return;
     if (info.isFile()) {
-      if (languageOf(path) || marker.test(basename(path)) || config.test(path)) files.push(shortPath(relative(root, path)));
+      if (supported(path)) files.push(shortPath(relative(root, path)));
     } else if (info.isDirectory()) {
       for (const entry of (await readdir(path)).sort()) {
-        if (limited && (files.length >= maxFiles || visited > 12_000)) break;
+        if (limited && (files.length >= maxFiles || visited > maxVisited)) break;
         if (ignored.test(entry)) continue;
         try { await scan(resolve(path, entry), depth + 1); }
         catch { limited = true; }
@@ -50,6 +54,62 @@ export async function collectFiles(rootPath: string, input = '.', maxFiles = 800
   // A conventional CMake test marker, without traversing the generated build tree.
   if (start === root && await realpath(resolve(root, 'build/CTestTestfile.cmake')).then(p => within(root, p), () => false)) files.push('build/CTestTestfile.cmake');
   return { files, limited };
+}
+
+// Git candidates are relative filenames, not directory roots to traverse. Scan the
+// current working-tree contents, never the index or a symlink's target.
+export async function collectSelectedFiles(root: string, candidates: string[], maxFiles = maxFilesDefault) {
+  const files: string[] = [];
+  let visited = 0;
+  for (const file of [...new Set(candidates)].sort()) {
+    const path = resolve(root, file);
+    if (isAbsolute(file) || !within(root, path) || !supported(file) || file.split('/').some(part => ignored.test(part))) continue;
+    if (++visited > maxVisited) return { files, limited: true };
+    try {
+      if (!(await lstat(path)).isFile() || await realpath(path) !== path) continue;
+    } catch (error) {
+      // A staged or committed path may have since been deleted locally.
+      if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) continue;
+      throw error;
+    }
+    if (files.length >= maxFiles) return { files, limited: true };
+    files.push(shortPath(relative(root, path)));
+  }
+  return { files, limited: false };
+}
+
+function projectLanguage(file: string): Language | undefined {
+  if (file === 'Cargo.toml') return 'Rust';
+  if (file === 'tsconfig.json') return 'TypeScript';
+  if (/\.(?:slnx?|csproj)$/.test(file)) return 'C#';
+  if (file.endsWith('.gpr')) return 'Ada';
+}
+
+export async function collectProjectFiles(root: string, selected: string[]) {
+  const parents = new Map<string, Set<Language>>();
+  for (const file of selected) {
+    const language = projectLanguage(basename(file)) ?? languageOf(file);
+    if (language !== 'Rust' && language !== 'TypeScript' && language !== 'C#' && language !== 'Ada') continue;
+    for (let dir = dirname(file); ; dir = dirname(dir)) {
+      const languages = parents.get(dir) ?? new Set<Language>();
+      parents.set(dir, languages.add(language));
+      if (dir === '.') break;
+    }
+  }
+  const manifests: string[] = [];
+  let limited = false;
+  for (const [dir, languages] of parents) {
+    const entries = (await readdir(resolve(root, dir))).sort();
+    for (const name of entries) {
+      const language = projectLanguage(name);
+      if (!language || !languages.has(language)) continue;
+      if (manifests.length >= maxVisited) { limited = true; break; }
+      manifests.push(dir === '.' ? name : `${dir}/${name}`);
+    }
+    if (limited) break;
+  }
+  const result = await collectSelectedFiles(root, manifests);
+  return { files: result.files, limited: limited || result.limited };
 }
 
 export async function readCandidate(rootPath: string, file: string): Promise<string | undefined> {
@@ -91,22 +151,26 @@ export function cryptoFindings(file: string, source: string): Finding[] {
   return findings;
 }
 
-export function plan(files: string[], profile: Profile, scope = '.'): Job[] {
+export function plan(files: string[], profile: Profile, scope = '.', projectFiles?: string[]): Job[] {
   const jobs: Job[] = [];
-  const add = (language: Language, label: string, bin: string, args: string[], scratch?: boolean) => jobs.push({ language, label, bin, args, scratch });
+  const manifests = projectFiles ?? files;
+  const add = (language: Language, label: string, bin: string, args: string[], scratch?: boolean, wholeProject = profile === 'runtime') => {
+    jobs.push({ language, label, bin, args, scratch, ...(wholeProject ? { scope: 'project' } : {}) });
+  };
   const forLang = (language: Language) => files.filter(f => languageOf(f) === language);
   const paths = (items: string[]) => items.map(file => `./${file}`);
   const python = forLang('Python');
   const html = forLang('HTML');
-  const cargo = files.includes('Cargo.toml') ? ['Cargo.toml'] : files.filter(f => basename(f) === 'Cargo.toml');
+  const cargo = !projectFiles && files.includes('Cargo.toml') ? ['Cargo.toml'] : manifests.filter(f => basename(f) === 'Cargo.toml');
   const java = forLang('Java');
   const cpp = forLang('C++');
-  const solutions = files.filter(f => /\.slnx?$/.test(f));
-  const cs = solutions.length ? solutions : files.filter(f => /\.csproj$/.test(f));
+  const solutions = manifests.filter(f => /\.slnx?$/.test(f));
+  const cs = !projectFiles && solutions.length ? solutions : manifests.filter(f => /\.(?:slnx?|csproj)$/.test(f));
+  const tsconfigs = manifests.filter(f => basename(f) === 'tsconfig.json');
   const ada = forLang('Ada');
   const runtime = profile === 'runtime';
   if (runtime) {
-    for (const manifest of cargo) add('Rust', 'Test all targets (offline)', 'cargo', ['test', '--offline', '--all-targets', '--manifest-path', `./${manifest}`]);
+    for (const manifest of cargo) add('Rust', 'Test all targets (offline)', 'cargo', ['test', '--offline', '--all-targets', '--message-format=short', '--manifest-path', `./${manifest}`]);
     if (files.includes('pom.xml')) add('Java', 'Maven tests (offline)', 'mvn', ['-o', 'test']);
     for (const testFile of files.filter(f => basename(f) === 'CTestTestfile.cmake')) add('C++', 'CTest (existing build)', 'ctest', ['--test-dir', `./${dirname(testFile)}`, '--output-on-failure', '--no-tests=error']);
     for (const project of cs) add('C#', 'Project tests (no restore)', 'dotnet', ['test', `./${project}`, '--no-restore']);
@@ -115,17 +179,20 @@ export function plan(files: string[], profile: Profile, scope = '.'): Job[] {
     return jobs;
   }
   if (python.length) {
-    add('Python', 'Ruff correctness', 'ruff', ['check', ...(profile === 'auto' ? ['--isolated', '--no-cache'] : []), '--select', 'E4,E7,E9,F,B,SIM', '--', ...paths(python)]);
-    if (profile === 'static') add('Python', 'mypy strict', 'mypy', ['--strict', '--', ...paths(python)]);
+    add('Python', 'Ruff correctness', 'ruff', ['check', '--output-format=concise', ...(profile === 'auto' ? ['--isolated', '--no-cache'] : []), '--select', 'E4,E7,E9,F,B,SIM', '--', ...paths(python)]);
+    if (profile === 'static') add('Python', 'mypy strict', 'mypy', ['--strict', '--show-column-numbers', '--', ...paths(python)]);
   }
   if (html.length) for (const file of html) add('HTML', `Tidy + accessibility: ${file}`, 'tidy', ['-errors', '-access', '3', `./${file}`]);
   if (profile === 'auto') return jobs;
-  for (const manifest of cargo) add('Rust', 'Clippy (offline, warnings denied)', 'cargo', ['clippy', '--offline', '--all-targets', '--manifest-path', `./${manifest}`, '--', '-D', 'warnings']);
+  for (const manifest of cargo) add('Rust', 'Clippy (offline, warnings denied)', 'cargo', ['clippy', '--offline', '--all-targets', '--message-format=short', '--manifest-path', `./${manifest}`, '--', '-D', 'warnings'], false, true);
+  for (const config of tsconfigs) {
+    add('TypeScript', `Type check: ${config}`, 'tsc', ['--project', `./${config}`, '--noEmit', '--pretty', 'false'], false, true);
+  }
   if (java.length) add('Java', 'javac (all warnings, no processors)', 'javac', ['-proc:none', '-Xlint:all', '-Werror', '-d', '@scratch', ...paths(java)], true);
   for (const file of cpp) add('C++', `clang-tidy: ${file}`, 'clang-tidy', [`./${file}`, '--checks=-*,clang-analyzer-*,bugprone-*,cert-*', '--warnings-as-errors=*', '--', '-x', 'c++', '-std=c++20', '-Wall', '-Wextra', '-Wpedantic', '-Werror']);
-  for (const project of cs) add('C#', 'Build (nullable + analyzers)', 'dotnet', ['build', `./${project}`, '--no-restore', '-warnaserror', '-p:Nullable=enable', '-p:EnableNETAnalyzers=true', '-p:AnalysisLevel=latest-all']);
-  const gpr = files.filter(f => extname(f) === '.gpr');
-  for (const project of gpr) add('Ada', `SPARK contract proof: ${project}`, 'gnatprove', ['-P', `./${project}`, '--mode=prove', '--checks-as-errors=on', '-j1']);
+  for (const project of cs) add('C#', 'Build (nullable + analyzers)', 'dotnet', ['build', `./${project}`, '--no-restore', '-warnaserror', '-p:Nullable=enable', '-p:EnableNETAnalyzers=true', '-p:AnalysisLevel=latest-all'], false, true);
+  const gpr = manifests.filter(f => extname(f) === '.gpr');
+  for (const project of gpr) add('Ada', `SPARK contract proof: ${project}`, 'gnatprove', ['-P', `./${project}`, '--mode=prove', '--checks-as-errors=on', '-j1'], false, true);
   for (const file of ada) add('Ada', `GNAT checks: ${file}`, 'gnatmake', ['-c', '-D', '@scratch', '-gnatc', '-gnatwa', '-gnatwe', '-gnata', `./${file}`], true);
   return jobs;
 }
@@ -145,9 +212,10 @@ export async function runChecks(jobs: Job[], exec: Exec, parallelism = 3): Promi
       const job = jobs[index]!;
       try {
         const result = await exec(job);
-        const output = [result.stderr, result.stdout].filter(Boolean).join('\n').split(/\r?\n/).slice(0, 120).map(cleanLine).join('\n').trim();
+        const lines = [result.stderr, result.stdout].filter(Boolean).join('\n').trimEnd().split(/\r?\n/);
+        const output = lines.slice(0, 120).map(cleanLine).join('\n').trim();
         const unavailable = result.code === 1 && !result.stdout && ['ENOENT', 'EACCES', 'EPERM'].some(code => result.stderr.trim() === `spawn ${job.bin} ${code}`);
-        outcomes[index] = { job, state: result.killed || unavailable ? 'unavailable' : result.code === 0 ? 'passed' : 'failed', output: result.killed ? `Cancelled, timed out, or exceeded output limit. ${output}` : unavailable ? `${job.bin} could not be started. ${output}` : output };
+        outcomes[index] = { job, state: result.killed || unavailable ? 'unavailable' : result.code === 0 ? 'passed' : 'failed', output: result.killed ? `Cancelled, timed out, or exceeded output limit. ${output}` : unavailable ? `${job.bin} could not be started. ${output}` : output, outputTruncated: lines.length > 120 };
       } catch (error) {
         const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
         outcomes[index] = { job, state: 'unavailable', output: missing ? `${job.bin} was not found on PATH.` : cleanLine(error instanceof Error ? error.message : String(error)) };

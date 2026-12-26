@@ -47,6 +47,13 @@ test('usage errors, outside scopes and empty projects fail without a clean verdi
   assert.equal(JSON.parse(empty.stdout).incomplete, true);
 });
 
+test('changed mode reports when Git is unavailable', { skip: process.platform === 'win32' }, t => {
+  const { run } = fixture(t);
+  const result = run('--changed');
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /requires Git on PATH/);
+});
+
 test('scope limits discovery and reports skipped candidates', t => {
   const { run, write } = fixture(t);
   write('clean.py', 'value = 1');
@@ -60,12 +67,17 @@ test('scope limits discovery and reports skipped candidates', t => {
 test('static checks distinguish failure, success, missing tools and coverage', { skip: process.platform === 'win32' }, t => {
   const { run, write, executable } = fixture(t);
   write('case.py', 'x = 1');
-  executable('ruff', String.raw`printf 'bad\033[31m check\n' >&2; exit 1`);
+  executable('ruff', String.raw`printf './case.py:2:4: F821 Undefined \033[31mname\n' >&2; exit 1`);
   const incomplete = run('--static', '--json');
   assert.equal(incomplete.status, 2);
-  assert.deepEqual(JSON.parse(incomplete.stdout).checks.map(x => [x.bin, x.state, x.output]), [
-    ['ruff', 'failed', 'bad check'], ['mypy', 'unavailable', 'mypy was not found on PATH.'],
+  const report = JSON.parse(incomplete.stdout);
+  assert.deepEqual(report.checks.map(x => [x.bin, x.state, x.output]), [
+    ['ruff', 'failed', './case.py:2:4: F821 Undefined name'], ['mypy', 'unavailable', 'mypy was not found on PATH.'],
   ]);
+  assert.deepEqual(report.checks[0].diagnostics, [{ file: 'case.py', line: 2, column: 4, rule: 'F821', severity: null, message: 'Undefined name' }]);
+  assert.deepEqual(report.checks[1].diagnostics, []);
+  assert.deepEqual(report.coverage.gaps, ['tool_unavailable']);
+  assert.deepEqual(report.coverage.native, [{ language: 'Python', status: 'incomplete', planned: 2, passed: 0, failed: 1, unavailable: 1, notRun: 0 }]);
   executable('mypy', 'exit 0');
   assert.equal(run('--static').status, 1);
   executable('ruff', 'exit 0');
@@ -75,6 +87,10 @@ test('static checks distinguish failure, success, missing tools and coverage', {
 test('runtime invokes the test runner only on explicit request', { skip: process.platform === 'win32' }, t => {
   const { run, write, executable } = fixture(t);
   write('test_sample.py', 'def test_fixture(): pass');
+  write('index.html', '<!doctype html>');
+  const blocked = run('--runtime', '--json');
+  assert.equal(blocked.status, 2);
+  assert.deepEqual(JSON.parse(blocked.stdout).coverage.gaps, ['tool_unavailable']);
   executable('python', '[ "$1 $2 $3 $4" = "-m pytest -q ." ]');
   assert.deepEqual(JSON.parse(run('--json').stdout).checks, []);
   const result = run('--runtime', '--json');
@@ -82,4 +98,22 @@ test('runtime invokes the test runner only on explicit request', { skip: process
   const report = JSON.parse(result.stdout);
   assert.equal(report.checks[0].label, 'pytest');
   assert.equal(report.checks[0].state, 'passed');
+  assert.deepEqual(report.coverage.gaps, []);
+  assert.deepEqual(report.coverage.native.map(x => [x.language, x.status]), [['HTML', 'not_applicable'], ['Python', 'completed']]);
+});
+
+test('reports missing project configuration separately from inapplicable checks', t => {
+  const { run, write } = fixture(t);
+  write('index.html', '<!doctype html>');
+  const htmlOnly = run('--runtime', '--json');
+  assert.equal(htmlOnly.status, 2);
+  const report = JSON.parse(htmlOnly.stdout);
+  assert.deepEqual(report.coverage.gaps, ['no_native_checks']);
+  assert.equal(report.coverage.native[0].status, 'not_applicable');
+  assert.equal(report.summary.unavailable, 0);
+
+  write('main.rs', 'fn main() {}');
+  const noManifest = JSON.parse(run('--runtime', '--json').stdout);
+  assert.deepEqual(noManifest.coverage.gaps, ['no_native_checks', 'missing_adapter_inputs']);
+  assert.equal(noManifest.coverage.native.find(x => x.language === 'Rust').status, 'not_configured');
 });

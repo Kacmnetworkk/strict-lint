@@ -12,10 +12,12 @@ test('policy flags API/config uses with line numbers, but not prose, comments, o
   assert.equal(cryptoFindings('Key.java', '// KeyPairGenerator.getInstance("RSA");\n/* Signature.getInstance("Ed25519"); */').length, 0);
 });
 
-test('all seven adapters plan checks and only safe file checks are automatic', () => {
-  const files = ['Cargo.toml', 'a.rs', 'a.java', 'a.cpp', 'a.cs', 'app.csproj', 'a.py', 'a.html', 'a.adb'];
+test('all eight adapters plan checks and only safe file checks are automatic', () => {
+  const files = ['Cargo.toml', 'a.rs', 'a.java', 'a.cpp', 'a.cs', 'app.csproj', 'a.py', 'a.html', 'a.adb', 'a.ts', 'tsconfig.json'];
   const staticJobs = plan(files, 'static');
-  assert.deepEqual(new Set(staticJobs.map(x => x.language)), new Set(['Rust', 'Java', 'C++', 'C#', 'Python', 'HTML', 'Ada']));
+  assert.deepEqual(new Set(staticJobs.map(x => x.language)), new Set(['Rust', 'Java', 'C++', 'C#', 'Python', 'HTML', 'Ada', 'TypeScript']));
+  assert.deepEqual(staticJobs.find(x => x.bin === 'tsc')?.args, ['--project', './tsconfig.json', '--noEmit', '--pretty', 'false']);
+  assert.equal(staticJobs.find(x => x.bin === 'tsc')?.scope, 'project');
   assert.deepEqual(new Set(plan(files, 'auto').map(x => x.bin)), new Set(['ruff', 'tidy']));
   assert.equal(plan(['src/a.cs'], 'static').length, 0);
   assert.ok(plan(['app.gpr', 'a.adb'], 'static').some(x => x.bin === 'gnatprove' && x.args.includes('--mode=prove')));

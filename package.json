@@ -11,6 +11,7 @@
   "scripts": {
     "build": "tsc",
     "test": "npm run build && node --test test/*.test.mjs",
+    "lint:self": "node dist/cli.js --static",
     "prepack": "npm run build"
   },
   "devDependencies": {

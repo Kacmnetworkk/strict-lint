@@ -4,13 +4,18 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { cleanLine, collectFiles, cryptoFindings, languageOf, maxJobs, plan, readCandidate, runChecks, type Exec, type Finding, type Outcome } from './engine.js';
+import { cleanLine, collectFiles, collectProjectFiles, cryptoFindings, maxJobs, plan, readCandidate, runChecks, type Exec, type Finding, type Outcome } from './engine.js';
+import { collectChangedFiles } from './changed.js';
+import { nativeCoverage, type Gap } from './coverage.js';
+import { diagnosticsFor } from './diagnostics.js';
 
 const help = `Usage: strict-lint [options] [path]
 
-  --policy             Scan for PQ migration advisories; no subprocesses (default)
+  --policy             Scan for PQ migration advisories (default)
   --static             Run native linters plus the policy scan (trusted projects only)
   --runtime            Run project tests from the root (trusted projects only)
+  --changed            Use Git to select staged, unstaged, and unignored untracked files
+  --base <ref>         Also include committed changes since the merge base (with --changed)
   --json               Emit a versioned JSON report to stdout
   --fail-on-advisory   Return 1 when PQ advisories are found
   --help, -h           Show this help
@@ -22,6 +27,7 @@ Native modes may execute project code. They are not sandboxed.`;
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     policy: { type: 'boolean' }, static: { type: 'boolean' }, runtime: { type: 'boolean' },
+    changed: { type: 'boolean' }, base: { type: 'string' },
     json: { type: 'boolean' }, 'fail-on-advisory': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) { console.log(help); return; }
@@ -30,6 +36,12 @@ async function main() {
   const profile = profiles[0] ?? 'policy';
   if (profile === 'runtime' && (positionals.length || values['fail-on-advisory'])) {
     throw new Error('--runtime must be run from the project root without a path or --fail-on-advisory.');
+  }
+  if (values.base !== undefined && (!values.changed || !values.base.trim())) {
+    throw new Error('--base requires --changed and a non-empty Git ref.');
+  }
+  if (values.changed && (profile === 'runtime' || positionals.length)) {
+    throw new Error('--changed does not accept --runtime or a path; run it from the directory to check.');
   }
 
   const root = await realpath(process.cwd());
@@ -42,12 +54,17 @@ async function main() {
   if (profile !== 'policy' && root === home) {
     throw new Error('Run native checks from a trusted project directory, not your home directory.');
   }
-  const inventory = await collectFiles(root, input);
-  const notes: string[] = [];
+  const inventory = values.changed ? await collectChangedFiles(root, values.base) : await collectFiles(root, input);
+  const noOp = Boolean(values.changed && !inventory.files.length && !inventory.limited);
+  const selection = { mode: values.changed ? 'changed' : 'all', base: values.base ?? null, noOp };
+  const notes: string[] = noOp ? ['No supported changed files to check.'] : [];
   const findings: Finding[] = [];
   let outcomes: Outcome[] = [];
-  let incomplete = inventory.limited;
-  if (inventory.limited) notes.push('File discovery was limited; narrow the scope.');
+  const gaps: Gap[] = [];
+  let native: ReturnType<typeof nativeCoverage> = [];
+  let policy: { scanned: number; skipped: number; advisoriesLimited: boolean } | null = null;
+  const gap = (reason: Gap, note?: string) => { gaps.push(reason); if (note) notes.push(note); };
+  if (inventory.limited) gap('file_limit', 'File discovery was limited; narrow the scope.');
 
   if (profile !== 'runtime') {
     let skipped = 0;
@@ -59,24 +76,23 @@ async function main() {
       if (hits.length === 50 || hits.length > 100 - findings.length) capped = true;
       findings.push(...hits.slice(0, 100 - findings.length));
     }
-    if (skipped) notes.push(`${skipped} unreadable, binary, or oversized files skipped by policy.`);
-    if (capped) notes.push('PQ advisory limit reached; some findings may be omitted.');
-    incomplete ||= skipped > 0 || capped;
+    if (skipped) gap('policy_files_skipped', `${skipped} unreadable, binary, or oversized files skipped by policy.`);
+    if (capped) gap('policy_advisory_limit', 'PQ advisory limit reached; some findings may be omitted.');
+    policy = { scanned: inventory.files.length - skipped, skipped, advisoriesLimited: capped };
   }
 
-  if (profile !== 'policy') {
-    const jobs = plan(inventory.files, profile, scope);
-    const uncovered = [...new Set(inventory.files.map(languageOf))].filter(lang => lang && !jobs.some(job => job.language === lang));
-    if (!jobs.length) notes.push('No matching native checks; check scope, project layout, and prerequisites.');
-    if (uncovered.length) notes.push(`No ${profile} check selected for: ${uncovered.join(', ')}.`);
-    if (jobs.length > maxJobs) notes.push(`Only the first ${maxJobs} of ${jobs.length} native checks run.`);
-    incomplete ||= !jobs.length || jobs.length > maxJobs || uncovered.length > 0;
+  if (profile !== 'policy' && !noOp) {
+    const projects = values.changed ? await collectProjectFiles(root, inventory.files) : undefined;
+    if (projects?.limited) gap('project_file_limit', 'Project manifest discovery was limited; narrow the scope.');
+    const jobs = plan(inventory.files, profile, scope, projects?.files);
     outcomes = await runChecks(jobs.slice(0, maxJobs), nativeExec(root, profile === 'runtime' ? 120_000 : 60_000), profile === 'runtime' ? 1 : 3);
+    native = nativeCoverage(inventory.files, profile, jobs, outcomes);
+    const unconfigured = native.filter(row => row.status === 'not_configured');
+    if (!jobs.length) gap('no_native_checks', 'No applicable native checks ran; check scope and project layout.');
+    if (unconfigured.length) gap('missing_adapter_inputs', `No ${profile} check selected for: ${unconfigured.map(row => row.language).join(', ')}.`);
+    if (jobs.length > maxJobs) gap('job_limit', `Only the first ${maxJobs} of ${jobs.length} native checks ran.`);
   }
-  if (!inventory.files.length) {
-    notes.push('No supported source or configuration files found.');
-    incomplete = true;
-  }
+  if (!inventory.files.length && !noOp) gap('no_files', 'No supported source or configuration files found.');
   const summary = {
     files: inventory.files.length,
     passed: outcomes.filter(x => x.state === 'passed').length,
@@ -84,17 +100,23 @@ async function main() {
     unavailable: outcomes.filter(x => x.state === 'unavailable').length,
     advisories: findings.length,
   };
-  incomplete ||= summary.unavailable > 0;
+  if (summary.unavailable) gap('tool_unavailable');
+  const incomplete = gaps.length > 0;
   const exitCode = incomplete ? 2 : summary.failed || (values['fail-on-advisory'] && findings.length) ? 1 : 0;
   if (values.json) {
-    console.log(JSON.stringify({ schemaVersion: 1, profile, scope, summary, incomplete, exitCode, notes,
-      checks: outcomes.map(({ job: { language, label, bin }, state, output }) => ({ language, label, bin, state, output })), findings }, null, 2));
+    const checks = outcomes.map(outcome => {
+      const { job: { language, label, bin, scope: checkScope = 'files' }, state, output, outputTruncated = false } = outcome;
+      return { language, label, bin, scope: checkScope, state, output, outputTruncated, diagnostics: diagnosticsFor(outcome, root) };
+    });
+    console.log(JSON.stringify({ schemaVersion: 1, profile, scope, selection, summary, incomplete, exitCode, notes,
+      coverage: { gaps, policy, native }, checks, findings }, null, 2));
   } else {
-    console.log(`Strict Lint · ${profile} · ${cleanLine(scope)}`);
+    console.log(`Strict Lint · ${profile}${values.changed ? ' · changed files' : ''} · ${cleanLine(scope)}`);
     for (const { job, state, output } of outcomes) {
-      console.log(`${state.toUpperCase()} ${job.language} · ${cleanLine(job.label)}`);
+      console.log(`${state.toUpperCase()} ${job.language} · ${cleanLine(job.label)}${job.scope === 'project' ? ' · whole project' : ''}`);
       if (state !== 'passed' && output) console.log(output);
     }
+    for (const row of native) if (row.status === 'not_applicable') console.log(`NOT APPLICABLE ${row.language} · no ${profile} adapter`);
     for (const { file, line, family } of findings) console.log(`PQ REVIEW ${cleanLine(file)}:${line} · ${family}`);
     for (const note of notes) console.log(`NOTE ${note}`);
     console.log(`${summary.files} files · ${summary.passed} passed · ${summary.failed} failed · ${summary.unavailable} unavailable · ${summary.advisories} advisories${incomplete ? ' · incomplete' : ''}`);
