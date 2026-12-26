@@ -1,0 +1,20 @@
+{
+  "name": "strict-lint",
+  "version": "0.1.0",
+  "description": "Standalone native lint and policy checks for terminals and CI",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "bin": { "strict-lint": "./dist/cli.js" },
+  "files": ["dist"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}
