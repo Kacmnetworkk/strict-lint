@@ -15,7 +15,9 @@ const parenthesized = /^(.+)\((\d+),(\d+)\):\s+(error|warning)\s+([A-Z]+\d+):\s+
 const tidy = /^line (\d+) column (\d+) - (Warning|Error|Info):\s+(.+)$/i;
 const ruff = /^(.+?):(\d+):(\d+):\s+([A-Z]+\d+)\s+(.+)$/;
 const trailer = /\s+\[([\w-]+(?:,[\w-]+)*)\]$/;
-const locatedTools = new Set(['javac', 'clang-tidy', 'mypy', 'gnatmake', 'gnatprove', 'cargo']);
+const locatedTools = new Set(['javac', 'clang-tidy', 'mypy', 'gnatmake', 'gnatprove', 'cargo', 'shellcheck']);
+const eslint = /^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)(?:\s{2,}(\S+))?\s*$/;
+const go = /^(.+?\.go):(\d+):(\d+):\s+(.+)$/;
 
 export function diagnosticsFor({ job, output }: Outcome, root: string): Diagnostic[] {
   const result: Diagnostic[] = [];
@@ -31,9 +33,17 @@ export function diagnosticsFor({ job, output }: Outcome, root: string): Diagnost
     const key = JSON.stringify(item);
     if (!seen.has(key)) { seen.add(key); result.push(item); }
   }
+  let eslintFile: string | undefined;
   for (const line of output.split('\n')) {
     let match: RegExpExecArray | null;
-    if (job.bin === 'ruff' && (match = ruff.exec(line))) {
+    if (job.bin === 'eslint') {
+      if (eslintFile && (match = eslint.exec(line))) add(eslintFile, match[1], match[2], match[3], match[5], match[4]);
+      else if (isAbsolute(line.trim())) eslintFile = line.trim();
+      else if (line.trim()) eslintFile = undefined;
+    } else if (job.bin === 'go' && (match = go.exec(line))) {
+      const dir = job.args[0] === '-C' ? job.args[1] ?? '.' : '.';
+      add(resolve(root, dir, match[1]), match[2], match[3], '', undefined, match[4]);
+    } else if (job.bin === 'ruff' && (match = ruff.exec(line))) {
       add(match[1], match[2], match[3], '', match[4], match[5]);
     } else if ((job.bin === 'dotnet' || job.bin === 'tsc') && (match = parenthesized.exec(line))) {
       add(match[1], match[2], match[3], match[4], match[5], match[6]);
@@ -41,7 +51,7 @@ export function diagnosticsFor({ job, output }: Outcome, root: string): Diagnost
       const file = job.args.at(-1);
       if (file) add(file, match[1], match[2], match[3].toLowerCase(), undefined, match[4]);
     } else if (locatedTools.has(job.bin) && (match = located.exec(line))) {
-      const suffix = job.bin === 'mypy' || job.bin === 'clang-tidy' ? trailer.exec(match[6]) : null;
+      const suffix = ['mypy', 'clang-tidy', 'shellcheck'].includes(job.bin) ? trailer.exec(match[6]) : null;
       add(match[1], match[2], match[3], match[4], match[5] ?? suffix?.[1], suffix ? match[6].slice(0, suffix.index) : match[6]);
     }
   }

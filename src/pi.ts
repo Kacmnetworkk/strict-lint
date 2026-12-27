@@ -1,10 +1,15 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { matchesKey, truncateToWidth } from '@earendil-works/pi-tui';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { join, parse, relative, resolve } from 'node:path';
-import { cleanLine, collectFiles, languageOf, maxJobs, plan, runChecks, scanPolicy, type Finding, type Outcome, type Profile } from './engine.js';
-import { nativeCoverage } from './coverage.js';
+import { constants } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
+import { Type } from 'typebox';
+import { homedir } from 'node:os';
+import { parse, relative, resolve } from 'node:path';
+import { cleanLine, collectFiles, collectProjectFiles, languageOf, maxJobs, plan, runChecks, scanPolicy, type Finding, type Outcome, type Profile } from './engine.js';
+import { filesWithoutProject, nativeCoverage } from './coverage.js';
+import { corePath, nativeExec } from './native.js';
+import { compactReport, scan } from './core-api.js';
+import { installDocs } from './tools.js';
 
 type Report = { scope: string; profile: Profile | 'policy'; outcomes: Outcome[]; findings: Finding[]; notes: string[] };
 const key = 'strict-lint';
@@ -62,6 +67,7 @@ export default function strictLint(pi: ExtensionAPI) {
     const inventory = await collectFiles(root, input, profile === 'auto' ? 1 : 800);
     const report: Report = { scope, profile, findings: [], outcomes: [], notes: [] };
     if (inventory.limited) report.notes.push('File discovery was limited; narrow the scope for full coverage.');
+    if (profile === 'static' && inventory.unsupported.count) report.notes.push(`${inventory.unsupported.count} file(s) have no recognized type or adapter; use the CLI for coverage details.`);
     if (profile !== 'runtime') {
       const { findings, skipped, advisoriesLimited } = await scanPolicy(root, inventory.files, signal);
       report.findings = findings;
@@ -69,7 +75,14 @@ export default function strictLint(pi: ExtensionAPI) {
       if (advisoriesLimited) report.notes.push('PQ advisory limit reached; some findings may be omitted.');
     }
     if (profile !== 'policy') {
-      const jobs = plan(inventory.files, profile, scope);
+      const projects = profile === 'static' && scope !== '.' ? await collectProjectFiles(root, inventory.files) : undefined;
+      if (projects?.limited) report.notes.push('Project manifest discovery was limited; narrow the scope.');
+      const manifests = [...new Set([...inventory.files, ...(projects?.files ?? [])])];
+      const jobs = plan(inventory.files, profile, scope, manifests);
+      if (profile === 'static') {
+        const orphaned = filesWithoutProject(inventory.files, manifests, jobs);
+        if (orphaned.length) report.notes.push(`${orphaned.length} source file(s) have no enclosing project manifest.`);
+      }
       if (profile !== 'auto') {
         const uncovered = nativeCoverage(inventory.files, profile, jobs, []).filter(row => row.status === 'not_configured');
         if (!jobs.length) report.notes.push('No matching native checks; check project layout and prerequisites.');
@@ -78,16 +91,11 @@ export default function strictLint(pi: ExtensionAPI) {
       if (profile === 'auto' && !jobs.length) report.notes.push('PQ policy only for this edit; run /lint for native checks.');
       if (jobs.length > maxJobs) report.notes.push(`Only the first ${maxJobs} of ${jobs.length} native checks run; narrow the scope.`);
       if (jobs.length && !ctx.isProjectTrusted()) report.notes.push('Native checks skipped: Pi project trust is not active.');
-      if (ctx.isProjectTrusted()) report.outcomes = await runChecks(jobs.slice(0, maxJobs), async job => {
-        if (signal?.aborted) throw new Error('Lint cancelled.');
-        const scratch = job.scratch ? await mkdtemp(join(tmpdir(), 'pi-strict-lint-')) : undefined;
-        try {
-          const args = scratch ? job.args.map(arg => arg === '@scratch' ? scratch : arg) : job.args;
-          return await pi.exec(job.bin, args, {
-            cwd: root, timeout: profile === 'auto' ? 5_000 : profile === 'runtime' ? 120_000 : 60_000, maxBuffer: 64 * 1024, signal,
-          });
-        } finally { if (scratch) await rm(scratch, { recursive: true, force: true }); }
-      }, profile === 'runtime' ? 1 : 3);
+      if (ctx.isProjectTrusted()) {
+        report.outcomes = await runChecks(jobs.slice(0, maxJobs), nativeExec(root, profile === 'auto' ? 5_000 : profile === 'runtime' ? 120_000 : 60_000, signal), profile === 'runtime' ? 1 : 3);
+        const links = new Set(report.outcomes.filter(x => x.state === 'unavailable').map(x => installDocs(x.job)));
+        for (const link of links) if (link) report.notes.push(`Install or configure tools: ${link}`);
+      }
     }
     if (!inventory.files.length) report.notes.push('No supported source or configuration files found.');
     if (!signal?.aborted) { publish(report, ctx); return report; }
@@ -104,6 +112,46 @@ export default function strictLint(pi: ExtensionAPI) {
     serial = run;
     return run;
   }
+
+  pi.on('session_start', async (_event, ctx) => {
+    latest = undefined;
+    if (ctx.mode !== 'tui') return;
+    ctx.ui.setWidget(key, undefined);
+    const ready = await (async () => {
+      const path = corePath();
+      await access(path, constants.X_OK);
+      return (await stat(path)).isFile();
+    })().catch(() => false);
+    ctx.ui.setStatus(key, ctx.ui.theme.fg(ready ? 'muted' : 'warning',
+      ready ? 'Lint: Rust core found · /lint-doctor' : 'Lint: Rust core unavailable · /lint-doctor'));
+  });
+
+  pi.registerTool({
+    name: 'strict_lint',
+    label: 'Strict Lint',
+    description: 'Check the current project or a relative path. Policy scans for PQ migration advisories; doctor lists relevant analyzer prerequisites without running them. Static runs installed analyzers and requires project trust and interactive confirmation. Never applies fixes.',
+    promptSnippet: 'Check lint coverage and diagnostics before runtime; use doctor for missing tooling.',
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal('policy'), Type.Literal('doctor'), Type.Literal('static')]),
+      path: Type.Optional(Type.String({ minLength: 1, maxLength: 4096 })),
+    }, { additionalProperties: false }),
+    async execute(_id, { action, path }, signal, _update, ctx) {
+      const stopped = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} });
+      const abort = signal ?? ctx.signal;
+      abort?.throwIfAborted();
+      if (action === 'static') {
+        if (!ctx.isProjectTrusted() || !ctx.hasUI) {
+          return stopped('Native checks did not run: static lint requires Pi project trust and interactive confirmation. Use doctor to inspect prerequisites.');
+        }
+        if (!(await ctx.ui.confirm('Run native checks?', 'Analyzers can execute project hooks, write artifacts, and use the network. Continue?', { signal: abort }))) {
+          return stopped('Native checks were not authorized.');
+        }
+      }
+      const report = compactReport(await scan({ cwd: ctx.cwd, path, signal: abort,
+        profile: action === 'policy' ? 'policy' : 'static', doctor: action === 'doctor' }));
+      return { content: [{ type: 'text' as const, text: JSON.stringify(report) }], details: {} };
+    },
+  });
 
   pi.on('tool_result', async (event, ctx) => {
     if (!enabled || !ctx.hasUI || event.isError || (event.toolName !== 'edit' && event.toolName !== 'write')) return;
@@ -129,6 +177,24 @@ export default function strictLint(pi: ExtensionAPI) {
       } else if (profile === 'static' && ctx.isProjectTrusted() && !ctx.hasUI) return;
       const report = await enqueue(ctx, profile, input);
       if (report && ctx.mode === 'tui') ctx.ui.notify(`Strict Lint · ${counts(report)} · /lint-report`, report.outcomes.some(x => x.state === 'failed') ? 'warning' : 'info');
+    },
+  });
+
+  pi.registerCommand('lint-doctor', {
+    description: 'Check which analyzers are installed for this project or path, without running them',
+    async handler(raw, ctx) {
+      try {
+        const report = await scan({ cwd: ctx.cwd, path: raw.trim() || undefined, profile: 'static', doctor: true, signal: ctx.signal });
+        const tools = report.tools ?? [];
+        const missing = tools.filter(tool => !tool.present);
+        const lines = [`Strict Lint doctor · ${tools.length - missing.length}/${tools.length} executables found · ${report.checkedAt}`,
+          ...missing.slice(0, 12).map(tool => `${cleanLine(tool.bin)}: ${cleanLine(tool.docs ?? 'Install via your project’s toolchain.')}`),
+          ...(missing.length > 12 ? [`${missing.length - 12} more missing; narrow the path or use strict-lint --doctor.`] : []),
+          ...report.notes.map(cleanLine)];
+        ctx.ui.notify(lines.join('\n'), report.incomplete ? 'warning' : 'info');
+      } catch (error) {
+        if (!ctx.signal?.aborted) ctx.ui.notify(`Strict Lint: ${cleanLine(error instanceof Error ? error.message : String(error))}`, 'error');
+      }
     },
   });
 

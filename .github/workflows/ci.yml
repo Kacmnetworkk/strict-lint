@@ -27,6 +27,11 @@ jobs:
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           unset auth CHECKOUT_TOKEN
           git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+      - name: Check Rust tooling
+        run: |
+          rustc --version
+          cargo --version
+          rustup component add rustfmt clippy
       - name: Install locked dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Build and test

@@ -1,6 +1,6 @@
 {
   "name": "strict-lint",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "description": "Native lint and policy checks for terminals, CI, and Pi",
   "license": "MIT",
   "repository": {
@@ -16,8 +16,17 @@
     "strict-lint": "./dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist/*.js",
+    "dist/*.d.ts",
+    "dist/strict-lint-core-*",
+    "THIRD_PARTY_NOTICES.txt"
   ],
+  "exports": {
+    ".": {
+      "types": "./dist/core-api.d.ts",
+      "import": "./dist/core-api.js"
+    }
+  },
   "keywords": [
     "pi-package",
     "lint",
@@ -44,15 +53,18 @@
     }
   },
   "scripts": {
-    "build": "tsc",
+    "build": "npm run build:js && npm run build:native",
+    "build:js": "tsc --declaration",
+    "build:native": "node scripts/build-native.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
-    "lint:self": "node dist/cli.js --static",
+    "lint:self": "tsc --noEmit && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings",
     "prepack": "npm run build"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.11.0",
     "@earendil-works/pi-tui": "1.11.0",
     "@types/node": "22.20.8",
+    "typebox": "1.3.27",
     "typescript": "5.9.3"
   }
 }

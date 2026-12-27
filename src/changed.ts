@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { cleanLine, collectSelectedFiles } from './engine.js';
+import type { Adapter } from './adapters.js';
 
 const exec = promisify(execFile);
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -20,7 +21,7 @@ async function git(cwd: string, args: string[], context: string) {
   }
 }
 
-export async function collectChangedFiles(root: string, base?: string) {
+export async function collectChangedFiles(root: string, base?: string, adapters?: readonly Adapter[]) {
   const inside = await git(root, ['rev-parse', '--is-inside-work-tree'], '--changed requires a Git working tree');
   if (inside.trim() !== 'true') throw new Error('--changed requires a Git working tree.');
 
@@ -37,5 +38,5 @@ export async function collectChangedFiles(root: string, base?: string) {
       return names([...diff, fork, 'HEAD']);
     })());
   }
-  return collectSelectedFiles(root, (await Promise.all(sources)).flat());
+  return collectSelectedFiles(root, (await Promise.all(sources)).flat(), undefined, adapters);
 }

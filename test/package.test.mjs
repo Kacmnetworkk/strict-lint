@@ -30,6 +30,19 @@ test('the packed CLI and Pi commands work without installing Pi as a runtime dep
   const report = JSON.parse(execFileSync(process.execPath, [join(installed, 'dist/cli.js'), '--json'], { cwd: project, encoding: 'utf8', timeout: 10_000 }));
   assert.equal(report.summary.files, 1);
   assert.equal(report.exitCode, 0);
+  if (process.platform !== 'win32') {
+    const bin = join(temp, 'tools');
+    await mkdir(bin);
+    for (const name of ['ruff', 'mypy']) await writeFile(join(bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const native = JSON.parse(execFileSync(process.execPath, [join(installed, 'dist/cli.js'), '--static', '--json'], {
+      cwd: project, env: { ...process.env, PATH: bin }, encoding: 'utf8', timeout: 10_000,
+    }));
+    assert.deepEqual(native.checks.map(check => [check.bin, check.state]), [['ruff', 'passed'], ['mypy', 'passed']]);
+    const api = execFileSync(process.execPath, ['--input-type=module', '-e', 'import { scan } from "strict-lint"; console.log(typeof scan);'], {
+      cwd: prefix, encoding: 'utf8', timeout: 10_000,
+    });
+    assert.equal(api.trim(), 'function');
+  }
 
   const env = { PATH: process.env.PATH, HOME: temp, USERPROFILE: temp };
   execFileSync(process.execPath, [pi, '--agent-dir', agentDir, 'install', installed], { cwd: project, env, timeout: 15_000 });
@@ -51,12 +64,15 @@ test('the packed CLI and Pi commands work without installing Pi as a runtime dep
       assert.equal(event.success, true, JSON.stringify(event));
       if (event.id === 'commands') {
         const commands = event.data.commands.filter(cmd => cmd.sourceInfo?.path === join(installed, 'dist/pi.js'));
-        assert.deepEqual(commands.map(cmd => cmd.name).sort(), ['lint', 'lint-auto', 'lint-report']);
+        assert.deepEqual(commands.map(cmd => cmd.name).sort(), ['lint', 'lint-auto', 'lint-doctor', 'lint-report']);
         send({ id: 'policy', type: 'prompt', message: '/lint --policy' });
       } else if (event.id === 'policy') {
         assert.equal(event.data.disposition, 'handled');
         send({ id: 'report', type: 'prompt', message: '/lint-report' });
       } else if (event.id === 'report') {
+        assert.equal(event.data.disposition, 'handled');
+        send({ id: 'doctor', type: 'prompt', message: '/lint-doctor' });
+      } else if (event.id === 'doctor') {
         assert.equal(event.data.disposition, 'handled');
         completed = true;
         child.stdin.end();
@@ -65,6 +81,7 @@ test('the packed CLI and Pi commands work without installing Pi as a runtime dep
     const [code, signal] = await closed;
     assert.equal(code, 0, `Pi exited with ${code ?? signal}: ${stderr}`);
     assert.ok(completed, stderr);
+    assert.ok(notices.some(message => message.startsWith('Strict Lint doctor')), notices.join('\n'));
     assert.ok(notices.some(message => /STRICT LINT\s+policy/.test(message) && message.includes('0 PQ advisories')), notices.join('\n'));
   } finally {
     lines.close();

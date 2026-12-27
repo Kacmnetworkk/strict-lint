@@ -1,9 +1,14 @@
 **
 !package.json
 !package-lock.json
+!Cargo.toml
+!Cargo.lock
+!native/
+!native/**
 !tsconfig.json
 !README.md
 !LICENSE
+!THIRD_PARTY_NOTICES.txt
 !src/
 !src/**
 !test/

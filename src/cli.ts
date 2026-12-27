@@ -1,141 +1,68 @@
 #!/usr/bin/env node
-import { execFile } from 'node:child_process';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { join, parse, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { cleanLine, collectFiles, collectProjectFiles, maxJobs, plan, runChecks, scanPolicy, type Exec, type Finding, type Outcome } from './engine.js';
-import { collectChangedFiles } from './changed.js';
-import { nativeCoverage, type Gap } from './coverage.js';
-import { diagnosticsFor } from './diagnostics.js';
+import { cleanLine } from './engine.js';
+import { compactReport, scan } from './core-api.js';
+import { serveMcp } from './mcp.js';
 
 const help = `Usage: strict-lint [options] [path]
 
   --policy             Scan for PQ migration advisories (default)
-  --static             Run native linters plus the policy scan (trusted projects only)
+  --static             Run installed analyzers before runtime (trusted projects only)
   --runtime            Run project tests from the root (trusted projects only)
   --changed            Use Git to select staged, unstaged, and unignored untracked files
   --base <ref>         Also include committed changes since the merge base (with --changed)
+  --adapters <file>    Load explicitly trusted static adapters from JSON (see README)
+  --doctor             Show tools on PATH and install links without executing them (default: static)
   --json               Emit a versioned JSON report to stdout
+  --compact            Emit bounded JSON for agents (no duplicated raw output)
   --fail-on-advisory   Return 1 when PQ advisories are found
+  --mcp [root]         Serve MCP over stdio, pinned to one project directory
+  --allow-native      Permit MCP static analysis for a trusted root; off by default
   --help, -h           Show this help
 
 Exit codes: 0 completed, 1 failed checks or gated advisories,
             2 error, unavailable tools, or incomplete coverage.
-Native modes may execute project code. They are not sandboxed.`;
+Native modes may execute project code. They are not sandboxed. No automatic fixes.`;
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     policy: { type: 'boolean' }, static: { type: 'boolean' }, runtime: { type: 'boolean' },
-    changed: { type: 'boolean' }, base: { type: 'string' },
-    json: { type: 'boolean' }, 'fail-on-advisory': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    changed: { type: 'boolean' }, base: { type: 'string' }, adapters: { type: 'string' }, doctor: { type: 'boolean' },
+    json: { type: 'boolean' }, compact: { type: 'boolean' }, 'fail-on-advisory': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    mcp: { type: 'boolean' }, 'allow-native': { type: 'boolean' },
   } });
   if (values.help) { console.log(help); return; }
   const profiles = (['policy', 'static', 'runtime'] as const).filter(p => values[p]);
   if (profiles.length > 1 || positionals.length > 1) throw new Error('Choose at most one profile and one path. See --help.');
-  const profile = profiles[0] ?? 'policy';
-  if (profile === 'runtime' && (positionals.length || values['fail-on-advisory'])) {
-    throw new Error('--runtime must be run from the project root without a path or --fail-on-advisory.');
-  }
-  if (values.base !== undefined && (!values.changed || !values.base.trim())) {
-    throw new Error('--base requires --changed and a non-empty Git ref.');
-  }
-  if (values.changed && (profile === 'runtime' || positionals.length)) {
-    throw new Error('--changed does not accept --runtime or a path; run it from the directory to check.');
-  }
-
-  const root = await realpath(process.cwd());
-  const input = positionals[0] ?? '.';
-  const scope = (relative(root, resolve(root, input)) || '.').split(sep).join('/');
-  const home = await realpath(homedir()).catch(() => homedir());
-  if (root === parse(root).root || (root === home && scope === '.')) {
-    throw new Error('Run inside a project, or specify a project path below your home directory for a policy scan.');
-  }
-  if (profile !== 'policy' && root === home) {
-    throw new Error('Run native checks from a trusted project directory, not your home directory.');
-  }
-  const inventory = values.changed ? await collectChangedFiles(root, values.base) : await collectFiles(root, input);
-  const noOp = Boolean(values.changed && !inventory.files.length && !inventory.limited);
-  const selection = { mode: values.changed ? 'changed' : 'all', base: values.base ?? null, noOp };
-  const notes: string[] = noOp ? ['No supported changed files to check.'] : [];
-  let findings: Finding[] = [];
-  let outcomes: Outcome[] = [];
-  const gaps: Gap[] = [];
-  let native: ReturnType<typeof nativeCoverage> = [];
-  let policy: { scanned: number; skipped: number; advisoriesLimited: boolean } | null = null;
-  const gap = (reason: Gap, note?: string) => { gaps.push(reason); if (note) notes.push(note); };
-  if (inventory.limited) gap('file_limit', 'File discovery was limited; narrow the scope.');
-
-  if (profile !== 'runtime') {
-    const { findings: hits, ...coverage } = await scanPolicy(root, inventory.files);
-    findings = hits;
-    policy = coverage;
-    if (policy.skipped) gap('policy_files_skipped', `${policy.skipped} unreadable, binary, or oversized files skipped by policy.`);
-    if (policy.advisoriesLimited) gap('policy_advisory_limit', 'PQ advisory limit reached; some findings may be omitted.');
-  }
-
-  if (profile !== 'policy' && !noOp) {
-    const projects = values.changed ? await collectProjectFiles(root, inventory.files) : undefined;
-    if (projects?.limited) gap('project_file_limit', 'Project manifest discovery was limited; narrow the scope.');
-    const jobs = plan(inventory.files, profile, scope, projects?.files);
-    outcomes = await runChecks(jobs.slice(0, maxJobs), nativeExec(root, profile === 'runtime' ? 120_000 : 60_000), profile === 'runtime' ? 1 : 3);
-    native = nativeCoverage(inventory.files, profile, jobs, outcomes);
-    const unconfigured = native.filter(row => row.status === 'not_configured');
-    if (!jobs.length) gap('no_native_checks', 'No applicable native checks ran; check scope and project layout.');
-    if (unconfigured.length) gap('missing_adapter_inputs', `No ${profile} check selected for: ${unconfigured.map(row => row.language).join(', ')}.`);
-    if (jobs.length > maxJobs) gap('job_limit', `Only the first ${maxJobs} of ${jobs.length} native checks ran.`);
-  }
-  if (!inventory.files.length && !noOp) gap('no_files', 'No supported source or configuration files found.');
-  const summary = {
-    files: inventory.files.length,
-    passed: outcomes.filter(x => x.state === 'passed').length,
-    failed: outcomes.filter(x => x.state === 'failed').length,
-    unavailable: outcomes.filter(x => x.state === 'unavailable').length,
-    advisories: findings.length,
-  };
-  if (summary.unavailable) gap('tool_unavailable');
-  const incomplete = gaps.length > 0;
-  const exitCode = incomplete ? 2 : summary.failed || (values['fail-on-advisory'] && findings.length) ? 1 : 0;
-  if (values.json) {
-    const checks = outcomes.map(outcome => {
-      const { job: { language, label, bin, scope: checkScope = 'files' }, state, output, outputTruncated = false } = outcome;
-      return { language, label, bin, scope: checkScope, state, output, outputTruncated, diagnostics: diagnosticsFor(outcome, root) };
-    });
-    console.log(JSON.stringify({ schemaVersion: 1, profile, scope, selection, summary, incomplete, exitCode, notes,
-      coverage: { gaps, policy, native }, checks, findings }, null, 2));
-  } else {
-    console.log(`Strict Lint · ${profile}${values.changed ? ' · changed files' : ''} · ${cleanLine(scope)}`);
-    for (const { job, state, output } of outcomes) {
-      console.log(`${state.toUpperCase()} ${job.language} · ${cleanLine(job.label)}${job.scope === 'project' ? ' · whole project' : ''}`);
-      if (state !== 'passed' && output) console.log(output);
+  if (values.mcp) {
+    if (Object.keys(values).some(key => !['mcp', 'allow-native', 'adapters'].includes(key)) || (values.adapters && !values['allow-native'])) {
+      throw new Error('--mcp only accepts a project root, --allow-native, and (with --allow-native) --adapters.');
     }
-    for (const row of native) if (row.status === 'not_applicable') console.log(`NOT APPLICABLE ${row.language} · no ${profile} adapter`);
+    await serveMcp(positionals[0] ?? '.', Boolean(values['allow-native']), values.adapters);
+    return;
+  }
+  if (values['allow-native']) throw new Error('--allow-native requires --mcp.');
+  const profile = profiles[0] ?? (values.doctor ? 'static' : 'policy');
+  const report = await scan({ path: positionals[0], profile, changed: values.changed, base: values.base,
+    failOnAdvisory: values['fail-on-advisory'], adapters: values.adapters, doctor: values.doctor });
+  const { checks, findings, notes, summary, coverage, tools, exitCode, incomplete, scope, checkedAt } = report;
+  if (values.compact) console.log(JSON.stringify(compactReport(report)));
+  else if (values.json) console.log(JSON.stringify(report, null, 2));
+  else {
+    console.log(`Strict Lint · ${tools ? 'doctor · ' : ''}${profile}${values.changed ? ' · changed files' : ''} · ${cleanLine(scope)} · ${checkedAt.slice(0, 10)} UTC`);
+    for (const tool of tools ?? []) console.log(`${tool.present ? 'FOUND' : 'MISSING'} ${cleanLine(tool.bin)}${tool.docs && !tool.present ? ` · ${cleanLine(tool.docs)}` : ''}`);
+    for (const { state, language, label, scope, output, installDocs } of checks) {
+      console.log(`${state.toUpperCase()} ${cleanLine(language)} · ${cleanLine(label)}${scope === 'project' ? ' · whole project' : ''}`);
+      if (state !== 'passed' && output) console.log(output);
+      if (installDocs) console.log(`INSTALL ${cleanLine(installDocs)}`);
+    }
+    for (const row of coverage.native) if (row.status === 'not_applicable') console.log(`NOT APPLICABLE ${row.language} · no ${profile} adapter`);
     for (const { file, line, family } of findings) console.log(`PQ REVIEW ${cleanLine(file)}:${line} · ${family}`);
     for (const note of notes) console.log(`NOTE ${note}`);
-    console.log(`${summary.files} files · ${summary.passed} passed · ${summary.failed} failed · ${summary.unavailable} unavailable · ${summary.advisories} advisories${incomplete ? ' · incomplete' : ''}`);
+    if (tools) console.log(`Tool presence only; no analyzers ran${incomplete ? ' · incomplete' : ''}.`);
+    else console.log(`${summary.files} files · ${summary.passed} passed · ${summary.failed} failed · ${summary.unavailable} unavailable · ${summary.advisories} advisories${incomplete ? ' · incomplete' : ''}`);
   }
   process.exitCode = exitCode;
-}
-
-function nativeExec(cwd: string, timeout: number): Exec {
-  return async job => {
-    const scratch = job.scratch ? await mkdtemp(join(tmpdir(), 'strict-lint-')) : undefined;
-    try {
-      const args = scratch ? job.args.map(arg => arg === '@scratch' ? scratch : arg) : job.args;
-      return await new Promise((resolve, reject) => {
-        const child = execFile(job.bin, args, { cwd, timeout, maxBuffer: 64 * 1024, killSignal: 'SIGKILL', windowsHide: true }, (error, stdout, stderr) => {
-          if (!error) resolve({ code: 0, stdout, stderr, killed: false });
-          else if (error.killed || error.signal || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-            resolve({ code: 1, stdout, stderr, killed: true });
-          } else if (typeof error.code === 'number') resolve({ code: error.code, stdout, stderr, killed: false });
-          else reject(error);
-        });
-        child.stdin?.end();
-      });
-    } finally {
-      if (scratch) await rm(scratch, { recursive: true, force: true });
-    }
-  };
 }
 
 main().catch((error: unknown) => {
