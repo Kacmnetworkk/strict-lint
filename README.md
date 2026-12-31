@@ -4,17 +4,17 @@ Run static analyzers before runtime, whether the code was written by a person or
 
 ## Install from this checkout
 
-Building requires Node.js 22.19+, npm, and [Rust/Cargo](https://rustup.rs/) 1.89 or newer. Pi is optional. Install the linters for each project separately; installing Strict Lint does **not** install or update them.
+Building requires Node.js 22.19+, pnpm, and [Rust/Cargo](https://rustup.rs/) 1.89 or newer. Pi is optional. Install the linters for each project separately; installing Strict Lint does **not** install or update them.
 
 ```sh
-npm ci --ignore-scripts
-npm test
-npm pack
-npm install --global ./strict-lint-0.3.1.tgz
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm test
+pnpm pack
+pnpm add --global ./strict-lint-0.3.1.tgz
 strict-lint --help
 ```
 
-The npm tarball contains a Rust binary for the OS, architecture, and C library it was built for. Use a matching build or build from source on the target; the verified native target is Linux x64 (glibc). A trusted compatible runner can also be supplied with `STRICT_LINT_CORE=/absolute/path/to/strict-lint-core`. A missing core breaks native checks, not the default policy scan. npm installs do not compile Rust in a postinstall hook.
+The package tarball contains a Rust binary for the OS, architecture, and C library it was built for. Use a matching build or build from source on the target; the verified native target is Linux x64 (glibc). A trusted compatible runner can also be supplied with `STRICT_LINT_CORE=/absolute/path/to/strict-lint-core`. A missing core breaks native checks, not the default policy scan. Package installs do not compile Rust in a postinstall hook.
 
 ## Use from the project root
 
@@ -87,17 +87,42 @@ The Elixir example checks formatting only; add the appropriate compiler or corre
 - `--json` emits one versioned report with UTC time, selection, totals, gaps, diagnostic locations, and sanitized output. An empty diagnostics array is not a pass. `coverage.native` reports `completed`, `incomplete`, `not_configured`, or `not_applicable` by language; compare `summary` and `coverage.gaps`, too. `--compact` keeps those totals and gaps, omits passed checks and duplicate output, and reports omission counts. Use full JSON locally for deeper triage. Analyzer output can contain source snippets and should be treated as untrusted data, not instructions.
 - PQ findings are heuristic migration review leads, not cryptographic weaknesses or a compliance verdict.
 
-### Node API
+### Library toolkit
 
-The ESM API is provider-independent and can be called from CI, a local service, or your own agent integration. The caller establishes trust before selecting a native profile. Do not expose unvalidated paths or native execution to untrusted HTTP callers.
+The ESM package is a composable toolkit and provider-independent library for CI, local services, and custom agent integrations. The root entry point exposes the high-level scan and every building block; focused subpaths are also available:
 
 ```js
-import { scan, compactReport } from 'strict-lint';
+import { scan, compactReport, parseAdapters } from 'strict-lint';
 
-const result = await scan({ cwd: '/absolute/path/to/project', profile: 'static', changed: true });
+const adapters = parseAdapters({
+  version: 1,
+  adapters: [{
+    language: 'Elixir', extensions: ['.ex', '.exs'], bin: 'mix',
+    args: ['format', '--check-formatted', '{file}'],
+    docs: 'https://hexdocs.pm/mix/Mix.Tasks.Format.html',
+  }],
+});
+const result = await scan({ cwd: '/absolute/path/to/project', profile: 'static', changed: true, adapters });
 console.log(JSON.stringify(compactReport(result)));
 process.exitCode = result.exitCode;
 ```
+
+```js
+import { collectFiles, diagnosticsFor, plan, runChecks, scanPolicy } from 'strict-lint/engine';
+
+const inventory = await collectFiles('/absolute/path/to/project');
+const policy = await scanPolicy('/absolute/path/to/project', inventory.files);
+const outcomes = await runChecks(plan(inventory.files, 'static'), myExecutor);
+const diagnostics = outcomes.flatMap(outcome => diagnosticsFor(outcome, '/absolute/path/to/project'));
+```
+
+- `strict-lint` — `scan`, `compactReport`, `parseAdapters`, `loadAdapters`, file collection and planning helpers, `runChecks`, policy scanning, diagnostics, coverage, native runner, tool inspection, and MCP server.
+- `strict-lint/core` — `scan`, `compactReport`, `ScanOptions`, `ScanReport`.
+- `strict-lint/engine` — discovery, planning, policy rules, execution, and text/path helpers (`collectFiles`, `collectSelectedFiles`, `collectProjectFiles`, `plan`, `runChecks`, `scanPolicy`, `cryptoFindings`, `languageOf`, `readCandidate`, `cleanLine`, `maxJobs`).
+- `strict-lint/adapters`, `strict-lint/changed`, `strict-lint/coverage`, `strict-lint/diagnostics`, `strict-lint/native`, `strict-lint/tools`, `strict-lint/mcp` — the corresponding building blocks.
+- `scan({ adapters })` accepts either a trusted JSON adapter path or an in-memory adapter list validated with `parseAdapters`/`loadAdapters`.
+
+The caller establishes trust before selecting a native profile. Do not expose unvalidated paths, adapters, or native execution to untrusted HTTP callers.
 
 ### MCP over stdio
 
@@ -129,7 +154,7 @@ Try the built package with `pi --no-extensions -e "$PWD"`. Enable startup loadin
 
 ## CI and Docker
 
-`npm test` builds the Rust runner and TypeScript integration, exercises fake analyzer subprocesses and MCP over stdio, and smoke-tests the installed npm package and Pi. `npm run lint:self` runs TypeScript checks, rustfmt, and Clippy. To build a local Linux container:
+`pnpm test` builds the Rust runner and TypeScript integration, exercises fake analyzer subprocesses and MCP over stdio, and smoke-tests the installed package tarball and Pi. `pnpm run lint:self` runs TypeScript checks, rustfmt, and Clippy. To build a local Linux container:
 
 ```sh
 docker build -t strict-lint:local .
@@ -137,8 +162,8 @@ docker run --rm --network none \
   --mount "type=bind,src=$PWD,dst=/workspace,readonly" strict-lint:local --json
 ```
 
-The non-root image includes Git and the core, not the external analyzers. If Git rejects the checkout ownership on Linux, pass `--user "$(id -u):$(id -g)"` as a Docker option. To export the tested npm tarball instead, use `docker build --target package --output type=local,dest=./dist/docker .`. Builds download public dependencies but do not publish anything.
+The non-root image includes Git and the core, not the external analyzers. If Git rejects the checkout ownership on Linux, pass `--user "$(id -u):$(id -g)"` as a Docker option. To export the tested package tarball instead, use `docker build --target package --output type=local,dest=./dist/docker .`. Builds download public dependencies but do not publish anything.
 
 When updating `Cargo.lock`, refresh `THIRD_PARTY_NOTICES.txt` with `node scripts/rust-notices.mjs > THIRD_PARTY_NOTICES.txt` and review its diff.
 
-Publishing is a separate maintainer action: run `npm publish ./strict-lint-0.3.1.tgz --dry-run` and verify the packaged binary target before publishing. Do not publish a single-host tarball as a universal native build.
+Publishing is a separate maintainer action: run `pnpm publish ./strict-lint-0.3.1.tgz --dry-run` and verify the packaged binary target before publishing. Do not publish a single-host tarball as a universal native build.

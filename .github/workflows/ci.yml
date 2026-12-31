@@ -32,9 +32,11 @@ jobs:
           rustc --version
           cargo --version
           rustup component add rustfmt clippy
+      - name: Install pnpm
+        run: npm install --global pnpm@12.25.1 --no-audit --no-fund
       - name: Install locked dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
+        run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Build and test
-        run: npm test
+        run: pnpm test
       - name: Run Strict Lint on this repository
-        run: npm run lint:self
+        run: pnpm run lint:self

@@ -5,13 +5,16 @@ import { cleanLine, collectFiles, collectProjectFiles, maxJobs, plan, runChecks,
 import { collectChangedFiles } from './changed.js';
 import { filesWithoutProject, nativeCoverage, type Gap } from './coverage.js';
 import { diagnosticsFor } from './diagnostics.js';
-import { loadAdapters } from './adapters.js';
+import { loadAdapters, parseAdapters, type Adapter } from './adapters.js';
 import { corePath, nativeExec } from './native.js';
 import { inspectTools, installDocs } from './tools.js';
 
 export type ScanOptions = {
   cwd?: string; path?: string; profile?: 'policy' | 'static' | 'runtime';
-  changed?: boolean; base?: string; failOnAdvisory?: boolean; adapters?: string; doctor?: boolean; signal?: AbortSignal;
+  changed?: boolean; base?: string; failOnAdvisory?: boolean;
+  /** Path to a version 1 adapter JSON file, or a trusted in-memory adapter list. */
+  adapters?: string | readonly Adapter[];
+  doctor?: boolean; signal?: AbortSignal;
 };
 
 /** Native profiles may execute project code; callers must establish trust first. */
@@ -37,7 +40,9 @@ export async function scan(options: ScanOptions = {}) {
     throw new Error('Run inside a project, or specify a project path below your home directory for a policy scan.');
   }
   if (profile !== 'policy' && root === home) throw new Error('Run native checks from a trusted project directory, not your home directory.');
-  const custom = adapters === undefined ? [] : await loadAdapters(resolve(root, adapters));
+  const custom = adapters === undefined ? []
+    : typeof adapters === 'string' ? await loadAdapters(resolve(root, adapters))
+    : parseAdapters({ version: 1, adapters });
   const inventory = changed ? await collectChangedFiles(root, base, custom) : await collectFiles(root, input, undefined, custom);
   const unsupported = inventory.unsupported;
   const noOp = Boolean(changed && !inventory.files.length && !inventory.limited && !(profile === 'static' && unsupported.count));

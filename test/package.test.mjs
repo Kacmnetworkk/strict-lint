@@ -10,9 +10,7 @@ import test from 'node:test';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const pi = join(repo, 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js');
-const npm = (args, cwd) => execFileSync(process.env.npm_execpath ? process.execPath : 'npm',
-  [...(process.env.npm_execpath ? [process.env.npm_execpath] : []), ...args],
-  { cwd, encoding: 'utf8', timeout: 30_000 });
+const pnpm = (args, cwd) => execFileSync('pnpm', args, { cwd, encoding: 'utf8', timeout: 30_000 });
 
 test('the packed CLI and Pi commands work without installing Pi as a runtime dependency', async t => {
   const temp = await mkdtemp(join(tmpdir(), 'strict-lint-package-'));
@@ -22,8 +20,10 @@ test('the packed CLI and Pi commands work without installing Pi as a runtime dep
   const project = join(temp, 'project');
   await mkdir(project);
   await writeFile(join(project, 'main.py'), 'print("hello")\n');
-  const [tarball] = JSON.parse(npm(['pack', '--ignore-scripts', '--json', '--pack-destination', temp], repo));
-  npm(['install', '--prefix', prefix, '--offline', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', join(temp, tarball.filename)], temp);
+  const tarball = JSON.parse(pnpm(['pack', '--ignore-scripts', '--json', '--pack-destination', temp], repo));
+  await mkdir(prefix);
+  await writeFile(join(prefix, 'package.json'), '{"private":true}\n');
+  pnpm(['add', '--offline', '--ignore-scripts', tarball.filename], prefix);
   const modules = join(prefix, 'node_modules');
   assert.deepEqual((await readdir(modules)).filter(name => !name.startsWith('.')), ['strict-lint']);
   const installed = join(modules, 'strict-lint');
@@ -38,10 +38,16 @@ test('the packed CLI and Pi commands work without installing Pi as a runtime dep
       cwd: project, env: { ...process.env, PATH: bin }, encoding: 'utf8', timeout: 10_000,
     }));
     assert.deepEqual(native.checks.map(check => [check.bin, check.state]), [['ruff', 'passed'], ['mypy', 'passed']]);
-    const api = execFileSync(process.execPath, ['--input-type=module', '-e', 'import { scan } from "strict-lint"; console.log(typeof scan);'], {
+    const api = execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import { scan, plan, parseAdapters } from "strict-lint";
+      import { runChecks } from "strict-lint/engine";
+      import { diagnosticsFor } from "strict-lint/diagnostics";
+      import { loadAdapters } from "strict-lint/adapters";
+      console.log(JSON.stringify([scan, plan, parseAdapters, runChecks, diagnosticsFor, loadAdapters].map(value => typeof value)));
+    `], {
       cwd: prefix, encoding: 'utf8', timeout: 10_000,
     });
-    assert.equal(api.trim(), 'function');
+    assert.deepEqual(JSON.parse(api), ['function', 'function', 'function', 'function', 'function', 'function']);
   }
 
   const env = { PATH: process.env.PATH, HOME: temp, USERPROFILE: temp };
