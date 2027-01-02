@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="130" viewBox="0 0 720 130" role="img" aria-labelledby="title">
+  <title id="title">Strict Lint</title>
+  <defs>
+    <linearGradient id="rainbow" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff3b5c"/>
+      <stop offset="18%" stop-color="#ff8a3d"/>
+      <stop offset="36%" stop-color="#ffd23f"/>
+      <stop offset="54%" stop-color="#3ddc97"/>
+      <stop offset="72%" stop-color="#38bdf8"/>
+      <stop offset="88%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#ec4899"/>
+    </linearGradient>
+    <linearGradient id="underline" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff3b5c"/>
+      <stop offset="25%" stop-color="#ffd23f"/>
+      <stop offset="50%" stop-color="#3ddc97"/>
+      <stop offset="75%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+  </defs>
+  <text x="360" y="84" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="76" font-weight="800" letter-spacing="1" fill="url(#rainbow)">Strict Lint</text>
+  <rect x="180" y="102" width="360" height="6" rx="3" fill="url(#underline)"/>
+</svg>
