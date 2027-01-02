@@ -12,8 +12,10 @@ Usage: strict-lint [options] [path]
   --base <ref>         Also include committed changes since the merge base (with --changed)
   --adapters <file>    Load explicitly trusted static adapters from JSON (see README)
   --doctor             Show tools on PATH and install links without executing them (default: static)
-  --json               Emit a versioned JSON report to stdout
-  --compact            Emit bounded JSON for agents (no duplicated raw output)
+  --format <format>    Output format: text (default), json, compact, or sarif
+  --json               Alias for --format json (versioned report to stdout)
+  --compact            Alias for --format compact (bounded JSON for agents)
+  --version            Print the strict-lint version and exit
   --fail-on-advisory   Return 1 when PQ advisories are found
   --mcp [root]         Serve MCP over stdio, pinned to one project directory
   --allow-native      Permit MCP static analysis for a trusted root; off by default
@@ -56,17 +58,25 @@ String, a path to a version 1 adapter JSON file. Only valid with `--static` or `
 
 Boolean. List the executables each planned check would run, with official install links, without executing anything. Implies the `static` profile when no other profile is given; `--doctor --runtime` lists test-runner prerequisites instead.
 
-`--doctor` checks executable presence, **not** versions, Cargo components, Python modules, project config, or whether a tool actually works. Use `--doctor --runtime` to list test-runner prerequisites. Put project-local tools on `PATH`, for example `PATH="$PWD/node_modules/.bin:$PATH" strict-lint --doctor` on a POSIX shell. Pin analyzer versions and dependencies with the project's package manager or CI image; follow the install links for current releases and upgrade guidance. `checkedAt` is the actual UTC time the report was produced, not a claim that installed binaries are current. Strict Lint does not fetch updates during scans or assume the newest release is compatible with your project.
+`--doctor` checks executable presence, **not** versions, Cargo components, Python modules, project config, or whether a tool actually works. Use `--doctor --runtime` to list test-runner prerequisites. Project-local executables in `node_modules/.bin`, `.venv/bin`, `venv/bin`, and `vendor/bin` are found automatically, before `PATH`, and are reported with their resolved absolute path in the `path` field; you do not need to edit `PATH`. Pin analyzer versions and dependencies with the project's package manager or CI image; follow the install links for current releases and upgrade guidance. `checkedAt` is the actual UTC time the report was produced, not a claim that installed binaries are current. Strict Lint does not fetch updates during scans or assume the newest release is compatible with your project.
 
 A missing executable is a coverage gap (`tool_unavailable`), so `--doctor` exits 2 until every expected tool is present. Gap codes: [coverage semantics](../learn/coverage-semantics.md#coverage-rows-and-gap-codes).
 
+### --format
+
+String, one of `text`, `json`, `compact`, or `sarif`. Selects the output format; the default is `text` (the human-readable report). `json` prints the full versioned report ([report fields](#report-fields)), `compact` prints the bounded report for agents ([compact report](#compact-report)), and `sarif` prints a SARIF 2.1.0 log suitable for GitHub code scanning and other SARIF consumers. Combining `--format` with `--json` or `--compact`, or giving conflicting or unknown output flags, is a usage error (exit 2).
+
 ### --json
 
-Boolean. Print the full versioned report (`schemaVersion: 1`) to stdout, pretty-printed. Field list: [report fields](#report-fields).
+Alias for `--format json`. Print the full versioned report (`schemaVersion: 1`) to stdout, pretty-printed. Field list: [report fields](#report-fields).
 
 ### --compact
 
-Boolean. Print the bounded report instead, for agents and logs. Field list: [compact report](#compact-report). `--compact` and `--json` are alternatives; `--compact` wins when both are given.
+Alias for `--format compact`. Print the bounded report instead, for agents and logs. Field list: [compact report](#compact-report).
+
+### --version
+
+Boolean. Print `strict-lint <version>` and exit 0. No scan runs.
 
 ### --fail-on-advisory
 
@@ -110,7 +120,7 @@ Absolute path to a trusted Rust runner, replacing the bundled `strict-lint-core-
 | `exitCode` | `0` \| `1` \| `2` | The process exit code — see [exit codes](../learn/exit-codes.md). |
 | `notes` | string[] | Human-readable remarks (skips, limits, no-op selection). |
 | `coverage` | object | `{ gaps, policy, native, unsupported, orphanFiles }` — see below. |
-| `tools` | array or absent | Present only for `--doctor`: `{ bin, docs, present }` rows. |
+| `tools` | array or absent | Present only for `--doctor`: `{ bin, docs, present, path? }` rows. `path` is the resolved absolute path when the tool is present. |
 | `checks` | array | One row per planned check — see below. |
 | `findings` | array | PQ advisories: `{ file, line, family }` where `family` is `RSA`, `ECC`, `DH`, or `DSA`. |
 

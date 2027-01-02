@@ -14,7 +14,7 @@ Every public export of the `strict-lint` package, by entry point. The exports ar
 | `strict-lint/coverage` | `dist/coverage.js` | [`filesWithoutProject`](#fileswithoutproject), [`nativeCoverage`](#nativecoverage), [`Gap`](#gap). |
 | `strict-lint/diagnostics` | `dist/diagnostics.js` | [`diagnosticsFor`](#diagnosticsfor), [`Diagnostic`](#diagnostic). |
 | `strict-lint/native` | `dist/native.js` | [`corePath`](#corepath), [`nativeExec`](#nativeexec). |
-| `strict-lint/tools` | `dist/tools.js` | [`inspectTools`](#inspecttools), [`installDocs`](#installdocs). |
+| `strict-lint/tools` | `dist/tools.js` | [`inspectTools`](#inspecttools), [`installDocs`](#installdocs), [`projectLocalBinDirs`](#projectlocalbindirs), [`ToolInfo`](#toolinfo). |
 | `strict-lint/mcp` | `dist/mcp.js` | [`serveMcp`](#servemcp). |
 
 ## The scan API
@@ -37,6 +37,8 @@ Validation happens before any file is read, and each failure is thrown as an `Er
 | `--changed does not accept --runtime or a path …` | `changed` with `runtime` or a `path`. |
 | `--adapters requires --static or --doctor …` | `adapters` with any other profile. |
 | `--doctor needs a native profile.` | `doctor` with the policy profile. |
+| `timeoutMs must be a safe integer from 1 to 120000.` | `timeoutMs` outside 1–120000, or not a safe integer. |
+| `parallelism must be a safe integer from 1 to 32.` | `parallelism` outside 1–32, or not a safe integer. |
 | `Run inside a project, or specify a project path below your home directory …` | root is a filesystem root, or your home directory with scope `.`. |
 | `Run native checks from a trusted project directory, not your home directory.` | a native profile rooted at your home directory. |
 | `--changed requires Git …` | `changed` outside a Git working tree, or Git missing. |
@@ -55,6 +57,8 @@ type ScanOptions = {
   failOnAdvisory?: boolean;  // exit 1 on PQ findings
   adapters?: string | readonly Adapter[];  // trusted path or validated list
   doctor?: boolean;          // inspect tools instead of running checks
+  timeoutMs?: number;        // per-check timeout, 1..120000; default 60000 static, 120000 runtime
+  parallelism?: number;      // concurrent checks, 1..32; default 3 static, 1 runtime
   signal?: AbortSignal;      // cancellation between checks
 }
 ```
@@ -76,6 +80,14 @@ function compactReport(report: ScanReport): object
 ```
 
 A bounded view for agents: at most 16 non-passing checks with 4 diagnostics each, 16 findings, 24 tools, strings truncated to 240 characters, and `omitted*` counters for everything dropped. It never changes `summary`, `coverage`, `incomplete`, or `exitCode`. Field list: [compact report](cli.md#compact-report).
+
+### sarifReport
+
+```ts
+function sarifReport(report: ScanReport): object
+```
+
+Convert a scan report into a SARIF 2.1.0 log: structured diagnostics become located results with deterministic `strict-lint/...` rule ids and severity-mapped levels, PQ findings become `strict-lint/pq-<family>` warnings, and every used rule appears in `tool.driver.rules`. Output is deterministic and bounded; raw tool output is never included. The CLI prints it with `--format sarif`.
 
 ## Adapters
 
@@ -384,11 +396,26 @@ Any value here sets `incomplete` and the exit code to 2. Meanings: [coverage sem
 ### inspectTools
 
 ```ts
-function inspectTools(jobs: Job[], cwd: string, core: string):
-  Promise<{ bin: string; docs: string; present: boolean }[]>
+function inspectTools(jobs: Job[], cwd: string, core: string): Promise<ToolInfo[]>
 ```
 
-Check `PATH` for the executable each job needs, plus the Rust core itself, without running anything. This is what `--doctor` prints. Presence only — not versions, config, or whether the tool works — see the [`--doctor` flag](cli.md#--doctor). The declared `docs` type is `string`; for a hand-written job whose `bin` has neither a `docs` field nor a built-in reference, the value is `null` at runtime.
+Check for the executable each job needs, plus the Rust core itself, without running anything. This is what `--doctor` prints. Project-local directories (`node_modules/.bin`, `.venv/bin`, `venv/bin`, `vendor/bin`) are checked before `PATH`, and a present tool carries its resolved absolute `path`. Presence only — not versions, config, or whether the tool works — see the [`--doctor` flag](cli.md#--doctor). The declared `docs` type is `string`; for a hand-written job whose `bin` has neither a `docs` field nor a built-in reference, the value is `null` at runtime.
+
+### projectLocalBinDirs
+
+```ts
+function projectLocalBinDirs(root: string): Promise<string[]>
+```
+
+Absolute paths of the known project-local executable directories under `root` that exist, in precedence order: `node_modules/.bin`, `.venv/bin`, `venv/bin`, `vendor/bin`. `nativeExec()` prepends these to the child `PATH` so local analyzers are found without editing the environment.
+
+### ToolInfo
+
+```ts
+type ToolInfo = { bin: string; docs: string | null; present: boolean; path?: string }
+```
+
+One `--doctor` row: the executable, its install reference, whether it was found, and — when present — the absolute path of the copy that won (project-local first, then `PATH`).
 
 ### installDocs
 

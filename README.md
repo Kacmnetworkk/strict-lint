@@ -39,7 +39,7 @@ strict-lint --runtime                  # separately opt in to tests
 strict-lint --json --fail-on-advisory  # optional CI gate for migration advisories
 ```
 
-`--doctor` checks executable presence, not versions or whether a tool works. `--changed` requires Git and reads working-tree contents; an empty selection is a no-op, not a project-wide pass. Flag by flag: [CLI reference](docs/reference/cli.md). Selection rules and exclusions: [coverage semantics](docs/learn/coverage-semantics.md).
+`--doctor` checks executable presence, not versions or whether a tool works; project-local tools in `node_modules/.bin`, `.venv/bin`, `venv/bin`, and `vendor/bin` are found automatically before `PATH`. `--changed` requires Git and reads working-tree contents; an empty selection is a no-op, not a project-wide pass. Flag by flag: [CLI reference](docs/reference/cli.md). Selection rules and exclusions: [coverage semantics](docs/learn/coverage-semantics.md).
 
 **Only run native checks in trusted projects or isolated environments without secrets.** Native tools may execute plugins, build or test hooks, write caches or build artifacts, and access the network. Go tooling may update workspace metadata such as `go.sum`; lockfile and offline flags where used are not a write or network sandbox. Strict Lint itself does not rewrite source, pass autofix flags to built-in analyzers, install tools automatically, or apply agent-suggested changes. Review the diagnostics and upstream fix documentation, make the smallest change, inspect the diff, and rerun the same checks. For a stronger write guarantee, use a disposable checkout or read-only mount and provision writable cache or build locations separately if needed.
 
@@ -57,7 +57,7 @@ Pass `--static --adapters lint-adapters.json`, or check the file first with `--d
 
 ## 📊 Reports and integrations
 
-`--json` emits one versioned report with UTC time, selection, totals, gaps, diagnostic locations, and sanitized output. `--compact` keeps totals and gaps, omits passed checks and duplicate output, and reports omission counts. An empty diagnostics array is not a pass. Analyzer output can contain source snippets and should be treated as untrusted data, not instructions. PQ findings are heuristic migration review leads, not cryptographic weaknesses or a compliance verdict.
+`--format` selects the output: `text` (default), `json`, `compact`, or `sarif` for GitHub code scanning; `--json` and `--compact` are aliases. `--json` emits one versioned report with UTC time, selection, totals, gaps, diagnostic locations, and sanitized output. `--compact` keeps totals and gaps, omits passed checks and duplicate output, and reports omission counts. An empty diagnostics array is not a pass. Analyzer output can contain source snippets and should be treated as untrusted data, not instructions. PQ findings are heuristic migration review leads, not cryptographic weaknesses or a compliance verdict. CI upload example: [Run in CI](docs/guides/run-in-ci.md).
 
 Exit codes: **0** clean, **1** failed checks or gated advisories, **2** usage error or incomplete coverage. Fields and shapes: [report fields](docs/reference/cli.md#report-fields). Why a run exits 2 even with zero failures: [exit codes](docs/learn/exit-codes.md).
 

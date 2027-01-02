@@ -49,7 +49,27 @@ strict-lint --static --changed --base origin/main --compact
 
 `--changed` needs Git on `PATH` and enough history to find the merge base. Selection rules are in [coverage semantics](../learn/coverage-semantics.md#changed-mode).
 
-### 5. Or run it hermetically in a container
+### 5. Upload results as SARIF
+
+```sh
+strict-lint --static --format sarif > strict-lint.sarif
+```
+
+`--format sarif` prints a SARIF 2.1.0 log — structured diagnostics with rule ids and levels, plus PQ findings as warnings — with no raw tool output. Upload it with `github/codeql-action/upload-sarif` to get inline annotations on the pull request:
+
+```yaml
+      - name: Static checks (SARIF)
+        run: strict-lint --static --format sarif > strict-lint.sarif
+        continue-on-error: true
+      - name: Upload SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: strict-lint.sarif
+```
+
+Keep the gating step (`--static --compact` or `--json --fail-on-advisory`) separate from the SARIF upload so a failed scan still uploads its report.
+
+### 6. Or run it hermetically in a container
 
 ```sh
 docker build -t strict-lint:local .
@@ -59,7 +79,7 @@ docker run --rm --network none \
 
 The non-root image includes Git and the core, not the external analyzers. If Git rejects the checkout ownership on Linux, pass `--user "$(id -u):$(id -g)"` as a Docker option. To export the tested package tarball instead, use `docker build --target package --output type=local,dest=./dist/docker .`. Builds download public dependencies but do not publish anything.
 
-### 6. Know what this repository's own CI runs
+### 7. Know what this repository's own CI runs
 
 `pnpm test` builds the Rust runner and TypeScript integration, exercises fake analyzer subprocesses and MCP over stdio, and smoke-tests the installed package tarball and Pi. `pnpm run lint:self` runs TypeScript checks, rustfmt, and Clippy. Both steps appear in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml).
 
