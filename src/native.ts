@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { isAbsolute } from 'node:path';
+import { delimiter, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Exec } from './engine.js';
+import { projectLocalBinDirs } from './tools.js';
 
 export const corePath = () => {
   const override = process.env.STRICT_LINT_CORE;
@@ -13,14 +14,28 @@ export const corePath = () => {
   return fileURLToPath(new URL(`./strict-lint-core-${process.platform}-${process.arch}${suffix}`, import.meta.url));
 };
 
+// The Rust core and its analyzers inherit this environment, so existing
+// project-local directories must be prepended to find local installs first.
+function localEnv(cwd: string): Promise<NodeJS.ProcessEnv> {
+  return (async () => {
+    const env = { ...process.env };
+    const key = Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH';
+    env[key] = [...await projectLocalBinDirs(cwd), env[key] ?? ''].filter(Boolean).join(delimiter);
+    return env;
+  })();
+}
+
 export function nativeExec(cwd: string, timeout: number, signal?: AbortSignal): Exec {
+  let env: Promise<NodeJS.ProcessEnv> | undefined;
   return async job => {
     signal?.throwIfAborted();
     const core = corePath();
+    env ??= localEnv(cwd);
+    const inherited = await env;
     // Do not kill the worker on cancellation: let it reap its child at its own deadline.
     const output = await new Promise<string>((resolve, reject) => {
       execFile(core, [String(timeout), job.scratch ? '1' : '0', job.bin, ...job.args], {
-        cwd, timeout: timeout + 5000, maxBuffer: 1024 * 1024, killSignal: 'SIGKILL', windowsHide: true,
+        cwd, env: inherited, timeout: timeout + 5000, maxBuffer: 1024 * 1024, killSignal: 'SIGKILL', windowsHide: true,
       }, (error, stdout) => {
         if (!error) resolve(stdout);
         else if (error.code === 'ENOENT') reject(new Error('Rust core is not installed for this platform. Build it or set STRICT_LINT_CORE.'));

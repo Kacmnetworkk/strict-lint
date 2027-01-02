@@ -21,6 +21,8 @@ const setup: Record<string, string> = {
 };
 export const installDocs = (job: Job) => job.docs ?? setup[job.bin] ?? null;
 
+export type ToolInfo = { bin: string; docs: string | null; present: boolean; path?: string };
+
 async function executable(path: string) {
   try {
     if (!(await stat(path)).isFile()) return false;
@@ -29,12 +31,40 @@ async function executable(path: string) {
   } catch { return false; }
 }
 
-export async function inspectTools(jobs: Job[], cwd: string, core: string) {
-  const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+/** Known project-local executable directories, in precedence order. */
+const localBinDirs = ['node_modules/.bin', '.venv/bin', 'venv/bin', 'vendor/bin'] as const;
+
+/** Absolute paths of the project-local executable directories that exist, in precedence order. */
+export async function projectLocalBinDirs(root: string): Promise<string[]> {
+  const dirs: string[] = [];
+  for (const dir of localBinDirs) {
+    const path = resolve(root, dir);
+    try {
+      if ((await stat(path)).isDirectory()) dirs.push(path);
+    } catch { /* Not every project uses every ecosystem. */ }
+  }
+  return dirs;
+}
+
+export async function inspectTools(jobs: Job[], cwd: string, core: string): Promise<ToolInfo[]> {
+  // Project-local directories win over PATH so doctor reports the copy scan() runs.
+  const dirs = [...await projectLocalBinDirs(cwd), ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)];
   const suffixes = process.platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
   const unique = new Map(jobs.map(job => [`${job.bin}\0${installDocs(job)}`, job]));
-  const native = await Promise.all([...unique.values()].map(async job => ({
-    bin: job.bin, docs: installDocs(job), present: (await Promise.all(dirs.flatMap(dir => suffixes.map(ext => executable(resolve(cwd, dir, job.bin + ext)))))).some(Boolean),
-  })));
-  return [{ bin: 'strict-lint-core', docs: 'https://github.com/Kacmnetworkk/strict-lint#install-from-this-checkout', present: await executable(core) }, ...native];
+  const native = await Promise.all([...unique.values()].map(async job => {
+    const hits = await Promise.all(dirs.map(async dir => {
+      for (const ext of suffixes) {
+        const path = resolve(cwd, dir, job.bin + ext);
+        if (await executable(path)) return path;
+      }
+      return undefined;
+    }));
+    const path = hits.find(Boolean);
+    const tool: ToolInfo = { bin: job.bin, docs: installDocs(job), present: path !== undefined };
+    if (path !== undefined) tool.path = path;
+    return tool;
+  }));
+  const coreTool: ToolInfo = { bin: 'strict-lint-core', docs: 'https://github.com/Kacmnetworkk/strict-lint#install-from-this-checkout', present: await executable(core) };
+  if (coreTool.present) coreTool.path = core;
+  return [coreTool, ...native];
 }

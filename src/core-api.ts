@@ -15,13 +15,25 @@ export type ScanOptions = {
   /** Path to a version 1 adapter JSON file, or a trusted in-memory adapter list. */
   adapters?: string | readonly Adapter[];
   doctor?: boolean; signal?: AbortSignal;
+  /** Per-check execution timeout in milliseconds (1..120000). */
+  timeoutMs?: number;
+  /** Maximum number of checks running concurrently (1..32). */
+  parallelism?: number;
+};
+
+const scanInteger = (name: string, value: number | undefined, min: number, max: number) => {
+  if (value !== undefined && (!Number.isSafeInteger(value) || value < min || value > max)) {
+    throw new Error(`${name} must be a safe integer from ${min} to ${max}.`);
+  }
 };
 
 /** Native profiles may execute project code; callers must establish trust first. */
 export async function scan(options: ScanOptions = {}) {
-  const { cwd = process.cwd(), path, profile = 'policy', changed, base, failOnAdvisory, adapters, doctor, signal } = options;
+  const { cwd = process.cwd(), path, profile = 'policy', changed, base, failOnAdvisory, adapters, doctor, signal, timeoutMs, parallelism } = options;
   signal?.throwIfAborted();
   if (!['policy', 'static', 'runtime'].includes(profile)) throw new Error('Unknown profile.');
+  scanInteger('timeoutMs', timeoutMs, 1, 120_000);
+  scanInteger('parallelism', parallelism, 1, 32);
   if (profile === 'runtime' && (path !== undefined || failOnAdvisory)) {
     throw new Error('--runtime must be run from the project root without a path or --fail-on-advisory.');
   }
@@ -77,7 +89,9 @@ export async function scan(options: ScanOptions = {}) {
       if (orphanFiles.length) gap('files_without_project', `${orphanFiles.length} source file(s) have no enclosing project manifest: ${orphanFiles.slice(0, 5).map(x => cleanLine(x).slice(0, 120)).join(', ')}.`);
     }
     if (doctor) tools = await inspectTools(jobs, root, corePath());
-    else outcomes = await runChecks(jobs.slice(0, maxJobs), nativeExec(root, profile === 'runtime' ? 120_000 : 60_000, signal), profile === 'runtime' ? 1 : 3);
+    else outcomes = await runChecks(jobs.slice(0, maxJobs),
+      nativeExec(root, timeoutMs ?? (profile === 'runtime' ? 120_000 : 60_000), signal),
+      parallelism ?? (profile === 'runtime' ? 1 : 3));
     native = nativeCoverage(inventory.files, profile, jobs, outcomes);
     const unconfigured = native.filter(row => row.status === 'not_configured');
     if (!jobs.length) gap('no_native_checks', 'No applicable native checks selected; check scope and project layout.');
