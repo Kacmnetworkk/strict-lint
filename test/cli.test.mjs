@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -116,4 +116,56 @@ test('reports missing project configuration separately from inapplicable checks'
   const noManifest = JSON.parse(run('--runtime', '--json').stdout);
   assert.deepEqual(noManifest.coverage.gaps, ['no_native_checks', 'missing_adapter_inputs']);
   assert.equal(noManifest.coverage.native.find(x => x.language === 'Rust').status, 'not_configured');
+});
+
+test('--version prints the package version and --format selects the output format', t => {
+  const { run, write } = fixture(t);
+  const version = run('--version');
+  assert.equal(version.status, 0);
+  assert.equal(version.stdout.trim(), `strict-lint ${JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}`);
+  assert.match(run('--help').stdout, /--format <format>/);
+
+  write('my code.py', 'key = rsa.generate_private_key()\n');
+  const json = run('--json');
+  const compact = run('--compact');
+  for (const [alias, format] of [['--json', 'json'], ['--compact', 'compact']]) {
+    const result = run('--format', format);
+    assert.equal(result.status, json.status);
+    const fromFormat = JSON.parse(result.stdout);
+    const fromAlias = JSON.parse(alias === '--json' ? json.stdout : compact.stdout);
+    assert.deepEqual({ ...fromFormat, checkedAt: null }, { ...fromAlias, checkedAt: null });
+  }
+
+  const sarif = run('--format', 'sarif');
+  assert.equal(sarif.status, 0);
+  const log = JSON.parse(sarif.stdout);
+  assert.equal(log.version, '2.1.0');
+  assert.equal(log.runs[0].tool.driver.name, 'Strict Lint');
+  assert.deepEqual(log.runs[0].results.map(result => [result.ruleId, result.level]), [['strict-lint/pq-RSA', 'warning']]);
+
+  // Exit-code semantics stay those of the report: an incomplete scan still exits 2.
+  const empty = fixture(t);
+  const incomplete = empty.run('--format', 'sarif');
+  assert.equal(incomplete.status, 2);
+  assert.equal(JSON.parse(incomplete.stdout).runs[0].tool.driver.name, 'Strict Lint');
+});
+
+test('conflicting or unknown output flags fail with a usage error', t => {
+  const { run } = fixture(t);
+  const conflicts = [
+    ['--json', '--compact'],
+    ['--format', 'json', '--json'],
+    ['--format', 'compact', '--compact'],
+    ['--format', 'yaml'],
+    ['--format', 'json', '--format', 'sarif'],
+    ['--format'],
+  ];
+  for (const args of conflicts) {
+    const result = run(...args);
+    assert.equal(result.status, 2, args.join(' '));
+    assert.match(result.stderr, /Strict Lint:/, args.join(' '));
+    assert.equal(result.stdout, '', args.join(' '));
+  }
+  assert.match(run('--json', '--compact').stderr, /conflict/);
+  assert.match(run('--format', 'yaml').stderr, /--format/);
 });

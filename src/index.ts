@@ -8,6 +8,8 @@
 export { scan, compactReport } from './core-api.js';
 export type { ScanOptions, ScanReport } from './core-api.js';
 
+export { sarifReport } from './reporters.js';
+
 export { loadAdapters, parseAdapters } from './adapters.js';
 export type { Adapter, AdapterConfig } from './adapters.js';
 
